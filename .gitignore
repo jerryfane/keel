@@ -1,0 +1,12 @@
+/target
+/dist
+*.local.toml
+keel.local.toml
+keel-guest.local.toml
+*.db
+*.db-wal
+*.db-shm
+*.log
+.env
+.env.*
+.DS_Store

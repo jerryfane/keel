@@ -1,0 +1,40 @@
+[package]
+name = "keel"
+version = "0.3.0"
+edition = "2021"
+rust-version = "1.88"
+authors = ["plotarmordev"]
+license = "Apache-2.0"
+description = "Single-binary Rust GPU, RAM, and LLM concurrency governor for local machines, multi-GPU Linux servers, and Apple Silicon Macs"
+readme = "README.md"
+repository = "https://github.com/plotarmordev/keel"
+homepage = "https://github.com/plotarmordev/keel"
+keywords = ["gpu", "scheduler", "nvidia", "llm", "apple-silicon"]
+categories = ["command-line-utilities", "concurrency"]
+
+[[bin]]
+name = "keel"
+path = "src/main.rs"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clap = { version = "4", features = ["derive"] }
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio", "http1", "client-legacy", "server-graceful"] }
+libc = "0.2"
+rusqlite = { version = "0.32", features = ["bundled"] }
+rustix = { version = "1", features = ["fs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "io-std", "sync", "time", "signal", "process", "macros"] }
+toml = "0.8"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

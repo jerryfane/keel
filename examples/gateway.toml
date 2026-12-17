@@ -1,0 +1,60 @@
+# Keel priority streaming gateway configuration.
+# Run with: keel --config examples/gateway.toml gateway
+# Zero prompt or response body logging — streams HTTP/1.1 + SSE directly to any OpenAI-compatible server.
+
+[gateway]
+name = "local-llm-gateway"
+upstream = "http://127.0.0.1:8080"
+
+# Concurrency lanes: 4 total, 1 reserved exclusively for P0 interactive traffic
+max_in_flight = 4
+p0_reserved_lanes = 1
+p1_max_lanes = 2
+p2_day_max_lanes = 2
+p2_night_max_lanes = 3
+
+# Overnight window (local hour based on tz_offset_hours) + idle burst for P2 batch jobs
+night_start_hour = 1
+night_end_hour = 7
+tz_offset_hours = 0
+p0_idle_burst_secs = 1200
+
+# Large-prefill stagger (112 KB+ prompts, or chunked requests without Content-Length)
+large_prefill_bytes = 114688
+max_concurrent_large_prefills = 2
+treat_chunked_as_large = true
+
+# Only these client IPs may read GET /keel/stats
+stats_allowed_ips = ["127.0.0.1", "::1"]
+
+# Optional caller labels to mask in metadata logs
+private_caller_patterns = []
+
+# Primary port for interactive users (P0) and coding agents (P1)
+[[gateway.listeners]]
+bind = "127.0.0.1:8888"
+default_priority = "p1"
+
+# Dedicated batch port: forces every request to P2 regardless of headers
+[[gateway.listeners]]
+bind = "127.0.0.1:8889"
+default_priority = "p2"
+force_priority = "p2"
+default_label = "batch"
+
+# Map trusted private network IPs (RFC 5737 documentation examples) to priority tiers
+[gateway.ip_rules."198.51.100.10"]
+label = "laptop"
+priority = "p0"
+may_escalate = true
+
+[gateway.ip_rules."127.0.0.1"]
+label = "local-agent"
+priority = "p1"
+may_escalate = false
+
+# Optional Bearer API key authentication (prefer SHA-256 hashes in api_key_hashes)
+# [gateway.api_key_hashes."<sha256-hex-of-token>"]
+# label = "owner-api"
+# priority = "p0"
+# may_escalate = true

@@ -1,0 +1,127 @@
+# Keel example cluster configuration (Apple Silicon Mac + Linux NVIDIA GPUs).
+# Copy to ~/.config/keel/keel.toml and adjust your machines, services, and groups.
+# Works for a single machine (1 Mac or 1 Linux NVIDIA box) or a multi-machine cluster over SSH.
+
+# Optional overrides (defaults: ~/.local/share/keel and ~/.local/share/keel/locks)
+# state_dir = "~/.local/share/keel"
+# lock_dir = "~/.local/share/keel/locks"
+
+# Optional shared POSIX group when multiple OS accounts share locks on the same host
+# lock_group = "gpu-users"
+
+# Optional compact 6-line Markdown status card updated on state changes
+# status_card_path = "/path/to/status/keel.md"
+
+# Optional caller name patterns masked to "<pattern> (private)" with payload sizes omitted from logs
+private_caller_patterns = []
+
+# Optional process-name hints used on macOS to flag unleased GPU jobs
+gpu_process_hints = ["llama-server", "llama-bench", "mlx.lm", "mlx_lm", "vllm", "sglang", "ollama"]
+
+# Optional allowlisted wakeup targets + config-driven argv notification command (executed directly, no shell)
+notify_targets = ["worker-a", "worker-b"]
+# Example webhook notifier (tokens: {target}, {subject}, {body}, {lease_id}, {event}, {targets}, {gpu_mode}, {ram_gb}, {owner}, {exit_code};
+# {event} is one of started, completed, failed, cancelled, expired, requeued):
+# notify_command = ["curl", "-fsS", "-X", "POST", "http://127.0.0.1:9000/keel-event", "-d", "{body}"]
+# Environment variables removed before notify_command runs (useful if your notifier reads caller session env vars):
+# notify_clear_env = ["AGENT_SESSION_ID", "AGENT_SESSION_TOKEN"]
+
+# Environment variable names saved with a durable `keel enqueue` job and restored if `keel daemon`
+# restarts its waiter. Only these names are written to disk; do not list variables that hold secrets.
+# job_env_keep = ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "TMPDIR"]
+
+# Optional name shown for the pause window on the web console (default: the paused model or service)
+# pause_window_label = "Nightly batch"
+
+# Optional GPU temperature guard (off unless warn_c or hold_c is set). At hold_c new GPU leases
+# for that machine wait until it has cooled to resume_c; running jobs are never stopped.
+# Needs `keel collect` or `keel daemon` running. Thresholds are in °C.
+# [thermal]
+# warn_c = 82.0
+# hold_c = 85.0
+# resume_c = 76.0
+# advice = "stagger heavy jobs; cap power with `nvidia-smi -pl <watts>` where supported"
+# [thermal.nodes.gpu-node-2]   # per-machine thresholds replace the shared ones
+# hold_c = 83.0
+
+# Optional restricted guest bridge target (used by `keel guest bridge`)
+# [guest]
+# target = "gpu-node-1"
+# owner = "guest"
+# ssh_user = "keel-guest"
+
+# Arbitrary user-defined gang groups for `keel run --gang <group>` (acquired in canonical sorted order)
+[groups]
+all-gpus = ["gpu-node-1", "gpu-node-2"]
+all-nodes = ["mac-workstation", "gpu-node-1", "gpu-node-2"]
+
+# Model-agnostic Prometheus metric names (swap serving engines without touching Rust code)
+[metric_keys]
+requests_running = ["requests_running", "num_requests_running", "num_running_reqs"]
+requests_waiting = ["requests_waiting", "num_requests_waiting", "num_queue_reqs"]
+prompt_tokens_total = ["prompt_tokens_total"]
+cached_tokens_total = ["prompt_tokens_cached_total"]
+generation_tokens_total = ["generation_tokens_total", "tokens_predicted_total"]
+
+# Local Apple Silicon Mac (unified memory)
+[[nodes]]
+name = "mac-workstation"
+lock_target = "mac-workstation"
+short_name = "MAC"
+aliases = ["mac", "local"]
+kind = "macos"
+role = "Apple Silicon Workstation"
+# RAM headroom defaults to 28% of detected host RAM. Optional overrides:
+# min_free_ram_pct = 28.0
+# min_free_ram_gb = 50.0  # takes precedence over percentage
+# memory_cooldown_secs = 60
+# memory_log_dir = "/var/log/keel"
+gpu_wired_limit_gb = 140.0
+resident_baseline_gb = 24.0
+
+# Remote Linux NVIDIA GPU server reachable over SSH
+[[nodes]]
+name = "gpu-node-1"
+lock_target = "gpu-node-1"
+short_name = "GPU1"
+aliases = ["gpu1"]
+kind = "linux-nvidia"
+role = "Linux NVIDIA Server"
+ssh_host = "gpu-node-1"
+# Optional per-GPU binding on multi-GPU hosts (`gpu_index = 0` or `gpu_pci_bus_id = "00000000:01:00.0"`)
+# gpu_index = 0
+# Optional cross-user VRAM busy threshold in MB (default 2000; set 0 to disable)
+# external_gpu_mem_mb = 2000
+
+# Second remote Linux NVIDIA server
+[[nodes]]
+name = "gpu-node-2"
+lock_target = "gpu-node-2"
+short_name = "GPU2"
+aliases = ["gpu2"]
+kind = "linux-nvidia"
+role = "Secondary Linux GPU"
+ssh_host = "gpu-node-2"
+
+# Optional local or remote OpenAI-compatible model servers monitored by `keel status`
+[[services]]
+name = "local-llm"
+node = "mac-workstation"
+nodes = ["mac-workstation"]
+port = 8080
+health_url = "http://127.0.0.1:8080/health"
+models_url = "http://127.0.0.1:8080/v1/models"
+gateway_stats_url = "http://127.0.0.1:8888/keel/stats"
+resident_process_match = ["--port 8080"]
+
+[[services]]
+name = "remote-llm"
+node = "gpu-node-1"
+nodes = ["gpu-node-1"]
+via_ssh_host = "gpu-node-1"
+port = 8000
+health_url = "http://127.0.0.1:8000/health"
+models_url = "http://127.0.0.1:8000/v1/models"
+metrics_url = "http://127.0.0.1:8000/metrics"
+gateway_stats_url = "http://127.0.0.1:8888/keel/stats"
+resident_process_match = ["vllm", "llama-server"]
