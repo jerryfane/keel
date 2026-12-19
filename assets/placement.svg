@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="268" viewBox="0 0 840 268" role="img" aria-labelledby="title desc">
+  <title id="title">Which host has room for a 24 GB job?</title>
+  <desc id="desc">The first host would have 20 GB of RAM left. Only the second, with 40 GB left, clears the configured 28 GB floor.</desc>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; font-size: 26px; font-weight: 600; fill: #192f42 }
+    .panel { fill: #f5f8fb; stroke: #cbd6df }
+    .track { fill: #dce5ed }
+    .ink { fill: #52677b }
+    .axis { stroke: #52677b; stroke-width: 3; stroke-dasharray: 6 5 }
+    .crossing { stroke: #fff }
+    .accent { fill: #006c69 }
+    .measure { fill: #fff; text-anchor: end }
+    .code { font-family: ui-monospace, 'SFMono-Regular', Consolas, monospace; font-size: 24px }
+    @media (prefers-color-scheme: dark) {
+      text { fill: #eef4fa }
+      .panel { fill: #111b26; stroke: #35485a }
+      .track { fill: #253648 }
+      .ink { fill: #b2c4d6 }
+      .axis { stroke: #b2c4d6 }
+      .crossing { stroke: #101923 }
+      .accent { fill: #60ddc5 }
+      .measure { fill: #101923 }
+    }
+  </style>
+  <rect class="panel" x="1" y="1" width="838" height="266" rx="16" stroke-width="2"/>
+  <path class="accent" d="M32 30h46L66 44H44zM48 49h14l-7 15z"/>
+  <text x="94" y="54" style="font-size:30px">RAM left after a 24 GB job</text>
+  <text class="code ink" x="806" y="53" text-anchor="end">--node auto</text>
+  <path class="track" d="M32 77H808v2H32z"/>
+  <text x="32" y="127">GPU 1</text>
+  <text x="32" y="193">GPU 2</text>
+  <rect class="track" x="148" y="94" width="510" height="48" rx="5"/>
+  <rect class="track" x="148" y="160" width="510" height="48" rx="5"/>
+  <rect class="ink" x="148" y="94" width="200" height="48" rx="5"/>
+  <rect class="accent" x="148" y="160" width="400" height="48" rx="5"/>
+  <text class="measure" x="332" y="127">20 GB</text>
+  <text class="measure" x="532" y="193">40 GB</text>
+  <path class="axis" d="M428 86V160M428 208V218"/>
+  <path class="axis crossing" d="M428 160V208"/>
+  <text class="ink" x="428" y="248" text-anchor="middle">28 GB floor</text>
+  <text class="ink" x="806" y="127" text-anchor="end">Skip</text>
+  <text class="accent" x="806" y="193" text-anchor="end">Run here</text>
+</svg>

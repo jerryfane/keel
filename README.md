@@ -1,198 +1,249 @@
 # Keel
 
-**Keep local GPUs, RAM, and model servers from colliding—across any Apple Silicon Mac or Linux NVIDIA machine.**
+**An idle GPU can still be full.** Keel queues GPU jobs and reserves host
+RAM on Apple Silicon Macs and Linux NVIDIA machines.
 
-I built Keel as a single Rust binary to govern my local compute machines without heavy cluster orchestrators. See free memory, live model slots, and who owns each GPU in one view. Put interactive chat ahead of background agents and batch jobs, and queue heavy GPU or RAM runs without OOM crashes or stale locks.
+I built Keel because my model server can sit at 0% GPU while its weights still
+occupy most of my Mac's unified memory. Starting a benchmark then can take down
+both jobs. Now I tell Keel how much RAM the run needs and let it pick a machine.
 
-![Rust](https://img.shields.io/badge/Rust-b7410e?style=flat-square) ![macOS + Linux](https://img.shields.io/badge/macOS_%2B_Linux-0969da?style=flat-square) ![Zero prompt logging](https://img.shields.io/badge/zero_prompt_logging-15803d?style=flat-square) ![Experimental](https://img.shields.io/badge/experimental-b45309?style=flat-square)
+![Where a 24 GB job fits with a 28 GB RAM floor](assets/placement.svg)
 
-[Quickstart](#quickstart) · [Example output](#example-output) · [Architecture](#architecture) · [How it works](#how-it-works) · [Privacy, safety, and limits](#privacy-safety-and-limits)
+With 44 GB free, the job would leave just 20 GB. With 64 GB free, it leaves
+40 GB. Only the second host clears the 28 GB floor in this example.
 
-| I want to… | Use | What you get |
-|---|---|---|
-| Check free RAM, GPUs, and model slots | `keel status`<br>`keel dashboard`<br>`keel web` | A phone-friendly summary in GB (`--wide` for a desktop table, `--json` for scripts), an offline dark-mode HTML snapshot, or a live strictly read-only Fleet Console (`127.0.0.1:18910`) |
-| Keep interactive chat fast under agent or batch load | `keel gateway` | A priority streaming HTTP/1.1 + SSE proxy (`P0` interactive, `P1` agents, `P2` batch) in front of any OpenAI-compatible server |
-| Run heavy GPU or RAM jobs without collisions | `keel run`<br>`keel enqueue` | Kernel-enforced single, multi-GPU, or gang locks, `--node auto` placement, host RAM budgets, cross-user VRAM detection, and crash-safe remote cleanup |
-
-Runs entirely on your machines. No account, nothing uploaded, zero prompt or response logging. Works on a single machine (one Apple Silicon Mac or one Linux NVIDIA box) or any mix of Macs and Linux NVIDIA servers (RTX, A100/H100, multi-GPU hosts, or unified-memory NVIDIA boxes) over SSH. **This is early, experimental software.**
+[Quickstart](#quickstart) · [Jobs](#run-or-queue-a-job) ·
+[Memory](#memory-guard) · [Resident models](#resident-models) ·
+[Gateway](#inference-gateway) · [Guests](#guest-jobs)
 
 ## Quickstart
 
-Requires Rust 1.88+ on macOS or Linux:
+One Rust binary. No account or config needed for local status. Use Rust 1.88+
+with Cargo's bin directory on your `PATH`. On Linux, install the NVIDIA driver
+and check that `nvidia-smi` works.
 
 ```sh
-git clone https://github.com/plotarmordev/keel.git
+git clone \
+  https://github.com/plotarmordev/keel
 cd keel
-cargo build --release
+cargo install --locked --path .
+keel status --live
 ```
 
-The release binary is at `target/release/keel` (~6 MB on disk, ~5–12 MB RAM at runtime):
+Without a config, Keel calls this machine `local`. For a checkout-only build,
+use `cargo build --release --locked` and run `./target/release/keel status`.
+
+| To see | Run |
+| :--- | :--- |
+| Free RAM, GPU use, owners and the queue | `keel status` |
+| A fresh probe instead of cached data | `keel status --live` |
+| A desktop table or JSON for scripts | `keel status --wide` or `--json` |
+| A static HTML snapshot | `keel dashboard --out keel.html` |
+| The read-only console on `127.0.0.1:18910` | `keel web` |
+
+**Before reserving RAM**, leave this running in its own terminal. It also
+keeps the web console up to date. `keel collect --once` saves a snapshot but
+doesn't start the memory sampler.
 
 ```sh
-./target/release/keel status --live
+keel collect
 ```
 
-To configure multiple machines, copy the starter config and edit it:
+## Run or queue a job
+
+In a second terminal, try a small CPU job. Replace `hostname` with your own
+command and set `--ram` to its peak **host RAM in decimal GB**, not GPU VRAM.
+
+```sh
+keel run --node local --ram 1 \
+  --gpu none -- hostname
+```
+
+`run` waits for a lease and stays attached. `enqueue` prints a lease ID and
+returns immediately. Here I run a benchmark first and queue an evaluation on
+the same GPU from another terminal:
+
+```sh
+keel run --node local --ram 24 \
+  --gpu exclusive --max 2h \
+  -- ./bench.sh
+```
+
+```sh
+id=$(keel enqueue --node local \
+  --ram 16 --job-key eval \
+  -- python3 eval.py)
+keel why "$id"
+keel queue --history
+```
+
+- `--gpu exclusive` is the default. Use `shared` for compatible GPU jobs or
+  `none` for CPU work. `--timeout` limits the wait; `--max` limits the run.
+- `--job-key` blocks duplicate queued or running work for the same account
+  and lock directory. Use `keel release "$id"` to cancel a queued job.
+- Run `keel daemon` as the submitting user to restart lost waiters, clean up
+  orphaned remote scopes and retry notifications. It doesn't replay jobs
+  already marked running. See [the example config](examples/keel.example.toml)
+  for `job_env_keep`, `notify_targets` and `notify_command`.
+
+### Pick a machine over SSH
+
+I use one controller for all submissions so the jobs share a lock directory.
+Start with [the example fleet](examples/keel.example.toml). Keep only your
+machines, groups and services, then restart the collector with the new config.
 
 ```sh
 mkdir -p ~/.config/keel
-cp examples/keel.example.toml ~/.config/keel/keel.toml
+cp -n examples/keel.example.toml \
+  ~/.config/keel/keel.toml
 ```
 
-Run the test suite:
+The example names the Mac `mac-workstation` (alias `local`) and two SSH hosts
+`gpu-node-1` and `gpu-node-2`. For remote execution, set `ssh_host` to a host
+with noninteractive SSH and a working Linux `systemd --user` session. Put the
+script on each candidate first. Keel doesn't copy your working directory.
 
 ```sh
-cargo test
+keel run --node auto --ram 24 \
+  --kind linux-nvidia --remote \
+  -- ./bench.sh
 ```
+
+`--node auto` tries the fewest active leases first, then the most free RAM.
+If all eligible machines are busy, the job waits in each queue and runs once.
+**Without `--remote`, the command runs on the controller**, even if the lease
+is remote. Auto placement sets `KEEL_SELECTED_NODE` and, for SSH targets,
+`KEEL_SELECTED_SSH_HOST`.
+
+For multiple GPUs in one host, give each target its own `gpu_index`. To lock
+both example servers together, use `--gang all-gpus` instead of `--node auto`.
+The group lock is all or nothing. It doesn't launch a process per machine.
 
 ### Set up with a coding agent
 
-Paste this into Claude Code, Codex, Cursor, or whichever coding agent you use:
+If you use a coding agent, give it this prompt from the checkout:
 
-```text
-Help me set up Keel on my machine(s): https://github.com/plotarmordev/keel
-Read its README.md and examples/keel.example.toml first, and follow them.
+> Read `README.md` and `examples/keel.example.toml`. Ask which machines, SSH
+> aliases and model endpoints I want to monitor. Show me the proposed config
+> before writing `~/.config/keel/keel.toml`. Keep it out of Git.
+> Run `keel status --live` and explain which GPUs are busy and why.
+> Don't start, stop or reconfigure any services or submit jobs.
 
-1. Build `keel` from source with `cargo build --release` (or check if Rust is installed first).
-2. Ask me which machines I want to track (my local Mac or Linux box, plus any remote
-   Linux NVIDIA machines reachable over SSH), any custom gang groups I want (like `all-gpus`),
-   and any local OpenAI-compatible model server URLs I want monitored.
-3. Write a clean `~/.config/keel/keel.toml` based on `examples/keel.example.toml` (keep my local
-   config out of git).
-4. Run `keel status --live` and show me the result in plain words: free RAM in GB, GPU
-   activity, and whether each configured server is healthy.
-5. Only if I ask, help me put `keel gateway` in front of a model server using
-   `examples/gateway.toml` or set up background `keel collect` / `keel daemon`.
+## Memory guard
 
-Don't restart, stop, or reconfigure any running model servers yourself.
-```
+`--ram` is a reservation, **not a hard limit**. Omitting it reserves zero.
+I budget for the peak because Keel can hold new work, but it can't stop an
+ordinary job from allocating more than it declared.
 
-## Example output
+| Signal | What happens to new RAM reservations |
+| :--- | :--- |
+| Less than 28% of host RAM left after reservations | Wait for headroom |
+| Missing data or a sample older than 12 seconds | Wait for fresh data |
+| OS memory pressure or a sharp drop in free RAM | Hold until recovery |
 
-A mixed Apple Silicon Mac + two Linux NVIDIA servers (`keel status`):
+`keel collect` samples memory every 5 seconds. A drop of at least 12% of
+**total** RAM within 15 seconds triggers a hold. After a pressure or drop
+incident, Keel requires 60 healthy seconds by default. Check
+`memory-incidents.jsonl` in the state directory for the process trees and
+leases involved.
 
-```text
-Keel: 268.4/384.0 GB free | Queue: 1
-  MAC          68/192 GB (124 free)    14% GPU          free
-  GPU1         24/64 GB (40 free)      88% 395W 69°C    bench-worker (+1 q)
-  GPU2         24/128 GB (104 free)    0% 18W 38°C      free
-  svc qwen-32b-q4        :8080 1/4 (q 0 · P0:1 P1:0 P2:0) · cache 74%
-  svc llama-70b-fp8      :8000 3/4 (q 2 · P0:0 P1:1 P2:2) · cache 81%
-24h (24.0h cov): MAC 38% · GPU1 71% · GPU2 19% | tok 4.82M | idle 112.4 GB·h
-```
+Set `min_free_ram_pct`, `min_free_ram_gb` (takes precedence) or
+`memory_cooldown_secs` per node. GPUs on one host share the RAM budget.
+The optional `[thermal]` rules in the example hold new GPU jobs on hot nodes.
+Neither guard guarantees protection from an instantaneous allocation spike.
 
-If someone starts a manual job outside Keel (for example, an interactive CUDA script over SSH or an unleased Metal benchmark on a Mac), Keel flags it on the next probe (15 s by default, or right away with `--live`) and blocks automated jobs from colliding with it:
+## Resident models
 
-```text
-ALERT: external/manual GPU activity active (automated jobs blocked)
-  GPU1         41/64 GB (23 free)      97% 430W 74°C    external/manual
-```
+A model can own memory even when it isn't serving requests. Configure
+`[[services]]` to monitor it. On NVIDIA, `resident_process_match` identifies
+known server processes. An `external/manual` warning means Keel detected GPU
+work it couldn't attribute. Check the host before starting another job.
 
-## Architecture
-
-Keel keeps all state on local disk (no external database, broker, or control plane):
-
-- **Telemetry collector (`keel collect`)**: samples host memory every 5 s (`memory-<host>.json`) and GPU/service state every 15 s (`state.json` + SQLite WAL history in `keel.db`).
-- **Scheduler & lock directory (`keel run`, `keel enqueue`)**: pure priority scheduler backed by POSIX `flock` lockfiles and atomic JSON tickets under `<lock_dir>/<target>/`.
-- **Supervisor daemon (`keel daemon`)**: reaps orphaned remote `systemd --user` scopes, restarts lost durable-queue waiters, and flushes deferred notification outbox entries.
-- **Read-only Fleet Console (`keel web`, `keel dashboard`)**: server-rendered HTML + JSON endpoints (`/api/state`, `/api/history`) backed strictly by local state files and read-only SQLite queries.
-- **Priority inference gateway (`keel gateway`)**: standalone Tokio + Hyper HTTP/1.1 + SSE streaming proxy with strict priority lane reservations and large-prefill staggering.
-- **Optional guest sandbox adapter (`keel guest`)**: outbound-SSH bridge and Linux forced-command relay for single-tenant disposable container execution.
-
-## How it works
-
-Keel is **device-agnostic** and **model-agnostic**. Configure machines, groups, services, and hooks in `~/.config/keel/keel.toml` (see [examples/keel.example.toml](examples/keel.example.toml)).
-
-### 1. Live status and Fleet Console (`keel status`, `keel collect`, `keel dashboard`, `keel web`)
-
-- **Any Apple Silicon Mac** (`kind = "macos"`): reads unified memory via `sysctl` + `vm_stat`, Metal activity via `ioreg`, and optional process hints.
-- **Any Linux NVIDIA box** (`kind = "linux-nvidia"`): reads `/proc/meminfo`, `nvidia-smi`, and per-PID `/proc/<pid>/cgroup`—either locally on a standalone Linux machine or over multiplexed SSH for remote boxes.
-- **Per-GPU isolation & external VRAM detection**: set `gpu_index = 0` (or `gpu_pci_bus_id = "00000000:01:00.0"`) on multi-GPU hosts so telemetry, preflight checks, and `CUDA_VISIBLE_DEVICES` all bind to the exact same GPU. Keel also checks `memory.used` and `memory.total` and fails closed when unattributed VRAM exceeds `external_gpu_mem_mb` (default `2000`, set `0` to disable), catching cross-user GPU jobs even when `nvidia-smi --query-compute-apps` hides other users' PIDs.
-- **Any OpenAI-compatible server**: auto-discovers the loaded model via `/v1/models`, reads `/health`, `/metrics`, and `/keel/stats`, and tracks 24-hour utilization and idle model RAM in SQLite (WAL mode). All sizes are reported in decimal **GB / MB / TB**.
-- **Strictly read-only Fleet Console (`keel web`)**: serves one self-contained, phone-friendly page rendered on the server (`GET`/`HEAD` only, loopback `127.0.0.1:18910` by default, zero external assets, strict CSP). Per machine it shows GPU %, power, temperature, free and total RAM, and who holds it now (a lease owner, `external/manual`, `resident service`, or `free`), with utilization bars and a GPU/RAM sparkline for the last 6 hours, 24 hours, or 7 days.
-
-### 2. Priority streaming gateway (`keel gateway`)
-
-Sit `keel gateway` in front of vLLM, SGLang, llama.cpp, MLX, Ollama, or any other OpenAI-compatible server:
-
-- **Three strict priority classes (`P0` > `P1` > `P2`)**: reserves dedicated lanes for interactive traffic (`P0`), caps automated agents (`P1`), and expands background batch jobs (`P2`) automatically overnight or when `P0` is idle.
-- **Dual-port isolation**: run an interactive/agent listener (e.g. `:8888`) and a forced-batch listener (e.g. `:8889`) backed by the same concurrency controller.
-- **Large-prefill stagger**: prevents concurrent large prompts (or chunked requests) from stalling interactive time-to-first-token, freeing the prefill slot as soon as the first token streams.
-- **Zero body inspection**: streams HTTP/1.1 + SSE untouched. Request/response bodies are never buffered or logged; API keys are hashed in memory with SHA-256.
-
-See [examples/gateway.toml](examples/gateway.toml).
-
-### 3. Crash-safe queue, leases, and memory guard (`keel run`, `keel enqueue`, `keel daemon`)
-
-- **Single & gang locks**: acquire one machine (`--node gpu-node-1`) or any user-defined group (`--gang all-gpus`) using kernel `flock` in canonical sorted, all-or-nothing non-blocking order. If a process dies or receives `SIGKILL`, the OS releases its local lock automatically.
-- **Auto placement (`--node auto`, alias `any`)**: run on whichever configured machine satisfies `--ram`/`--gpu` right now, freest first (fewest live leases, then most free RAM). `--kind linux-nvidia` or `--kind macos` narrows the candidates, and `--remote` keeps only machines with an `ssh_host`. Machines with a busy lock, a closed pause window, unattributed GPU use, or a failed preflight are skipped. When none is free, the lease waits in every candidate's queue and starts on the first one that frees; `keel queue` shows it as `auto:<candidates>` until then. The command receives `KEEL_SELECTED_NODE` (and `KEEL_SELECTED_SSH_HOST` when the machine has one); with `--remote` it runs on the selected machine.
-- **Device-agnostic host RAM guard**: declare a job's peak memory with `--ram` (decimal GB). `keel collect` samples macOS and Linux hosts every 5 seconds; new RAM reservations wait if telemetry is stale, OS memory pressure rises (macOS VM pressure or Linux PSI / low `MemAvailable`), or free RAM drops by 12% of the host's detected total in 15 seconds. After a hold, the host must stay at normal pressure with restored headroom for 60 seconds. By default Keel keeps 28% of detected host RAM free across all GPU targets sharing a host (`min_free_ram_pct`, `min_free_ram_gb`, and `memory_cooldown_secs` can override per node). `--no-preflight` does not bypass the RAM gate.
-- **Memory incident logs**: `memory-incidents.jsonl` in `state_dir` (or node `memory_log_dir`) records one bounded entry per hold episode (process-tree RSS, lease IDs, and recent RAM, pressure, and swap-out rates). Current and rotated logs are capped at 1 MB each, with zero command lines or environment variables collected.
-- **Crash-safe remote scopes (`--remote`)**: launches remote Linux jobs inside `systemd-run --user --scope` and verifies the remote scope has stopped before releasing the lock. If a local runner crashes, `keel daemon` fences the target and reaps the orphaned remote scope.
-- **Durable non-blocking queue**: `keel enqueue` persists a job record to disk, starts a detached waiter in the unified priority queue, and returns a lease ID. If the waiter dies or the host restarts before launch, `keel daemon` starts a new waiter without losing queue position. Every terminal outcome (finished, failed, cancelled with `keel release`, expired after `--timeout`) is written to the job log, delivered via `notify_command`, and visible in `keel why <id>` and `keel queue --history` for seven days.
-- **Duplicate protection (`--job-key`)**: pass a stable opaque `--job-key` when retrying. Within the same account and lock directory, a queued or still-running job with that key is refused until it exits.
-- **Reliable notifications (`--notify`)**: runs your configured `notify_command` via direct `exec` (no shell) with `notify_clear_env` stripped, audits outcomes in `<state_dir>/notify.log`, and retries deferred deliveries via `keel daemon` for up to 24 hours. Set `KEEL_NOTIFY_DRY_RUN=1` to log notices without executing `notify_command`.
-
-```sh
-# Exclusive local run with a 48 GB RAM budget and 2-hour max TTL
-keel run --node mac-workstation --ram 48 --gpu exclusive --max 2h -- ./bench.sh
-
-# Non-blocking background job on a remote GPU with start/finish notification
-keel enqueue --node gpu-node-1 --remote --prio p2 --notify worker-a -- python3 eval.py
-
-# Any free NVIDIA machine; the command learns where it landed
-keel run --node auto --kind linux-nvidia --ram 8 -- sh -c 'ssh "$KEEL_SELECTED_SSH_HOST" ./job.sh'
-```
-
-### 4. Thermal guard (`[thermal]`)
-
-Optional and off by default. Set GPU temperature thresholds in `keel.toml` to keep new GPU work off a hot machine:
-
-- **Warn** at `warn_c`: `keel status`, the status card, and the web console highlight the machine and its temperature.
-- **Hold** at `hold_c`: new GPU leases (`--gpu exclusive` and `--gpu shared`) wait in the queue until the GPU cools to `resume_c` (default: 5 °C below `hold_c`).
-- **Per-machine overrides**: `[thermal.nodes.<name>]` overrides shared values for one node.
-- **Operator guidance**: `advice` is displayed with warnings and holds (for example, a power cap hint).
-
-The guard uses temperatures recorded by `keel collect` or `keel daemon`. A hold survives missing samples for up to 15 minutes before failing open. Removing `[thermal]` disables enforcement immediately. It never stops already-running jobs, never holds `--gpu none` jobs, and `--no-preflight` skips it.
+**Monitoring doesn't pause or restore a server.** For a GPU that batch work
+may borrow only while the model is offline, add these fields to the existing
+`[[nodes]]` entry for `gpu-node-1`:
 
 ```toml
-[thermal]
-warn_c = 82.0
-hold_c = 85.0
-resume_c = 76.0
-advice = "stagger heavy jobs across nodes"
+pause_window_ssh_host = "gpu-node-1"
+pause_window_file = "/run/keel/window"
 ```
 
-### 5. Restricted Linux guest adapter (`keel guest`, opt-in / experimental)
+1. Have your service manager stop the model and verify the GPU is free.
+2. Publish the window file atomically on that host. For example,
+   `{"state":"open","until":1893456000}` uses Unix seconds. Replace the
+   timestamp with your actual restore deadline.
+3. Run the job. Keel needs at least 60 seconds left to start. It shortens the
+   run to leave a 30-second buffer and stops the job if the window closes early.
+4. Publish `{"state":"closed"}`, verify the worker has exited, then restore
+   the model with your service manager.
 
-For single-tenant isolated jobs on a dedicated Linux NVIDIA host, `keel guest` pairs an outbound SSH bridge on the controller (`keel guest bridge --target gpu-node-1` or `[guest]` in `keel.toml`) with a forced-command Linux relay (`keel guest relay`) and an independent 1-second memory/worker watchdog (`keel guest watchdog`).
+## Inference gateway
 
-- **Configuration**: root-owned `/etc/keel-guest.toml` on the Linux host specifies `mapped_uid` (>= 65536), `image` (pinned local Docker image ID `sha256:<64 hex>` with no declared volumes), `target` (matching the configured node name), and optional `owner` (default `"guest"`), `socket` (default `"/run/keel-guest/guest.sock"`), `ledger` (default `"guest.json"`), and `floor_kb` (default `16000000`).
-- **Isolation**: the SSH channel carries only resource requests and lease capabilities—never guest `argv`, paths, or output. The relay binds the local Unix socket (`0660`, verified via `SO_PEERCRED` against `mapped_uid`), copies only bounded regular files from `/srv/keel-guest/workspace` (512 MB, 8192 entries, no symlinks or hard links), and runs disposable `--network=none --read-only --cap-drop=ALL` containers using NVIDIA CDI GPU 0.
-- **Socket protocol**: send one newline-terminated JSON object per connection (max 16384 bytes) to the configured socket, keeping the connection open for replies (`run`, `enqueue`, `status`, `cancel`):
+I use the gateway when I want to keep chatting while a batch runs against the
+same server. It queues HTTP requests separately from machine leases. It streams
+HTTP/1.1 and SSE without logging prompts or response bodies.
 
-```json
-{"op":"run","request_id":"0123456789abcdef0123456789abcdef","kind":"gpu","ram_gb":8,"seconds":60,"workspace":"project","argv":["python3","test.py"]}
+With an OpenAI-compatible backend on `127.0.0.1:8080`, run this from the repo:
+
+```sh
+keel --config examples/gateway.toml \
+  gateway
 ```
 
-> **Experimental status**: macOS and Linux builds plus unit and admission-fence tests pass, while live Linux multi-user GPU isolation, watchdog deadman timing, and crash-recovery checks should be tested end-to-end on your own host before exposing the guest socket to untrusted users. The 1-second memory watchdog cannot guarantee recovery from a GPU driver hang or instantaneous allocation spike.
+Point clients at the proxy instead of the backend. The
+[gateway example](examples/gateway.toml) shares four slots across two ports:
 
-## Privacy, safety, and limits
+| Traffic | Port | Example policy |
+| :--- | :--- | :--- |
+| P0 chat | `8888` | One slot reserved for trusted P0 callers |
+| P1 agents | `8888` | Local default, at most two slots |
+| P2 batch | `8889` | Forced P2, two slots by day, up to three at night |
 
-| Question | Short answer |
-|---|---|
-| Where does my data go? | Nowhere. Everything runs locally on your machines and private network |
-| Are prompts or model outputs logged? | Never. The gateway streams bodies untouched and records only timing, byte counts (suppressible per caller), and status codes |
-| What hardware is supported? | Any Apple Silicon Mac (macOS) and any Linux machine with NVIDIA GPUs (RTX, A100/H100, multi-GPU servers, or unified-memory NVIDIA systems), local or over SSH |
-| Does it support Windows? | Not yet—Keel relies on POSIX `flock`, Unix signals, and `systemd` user scopes on Linux |
-| Will it touch my running model servers? | No. Monitoring is read-only; the gateway is opt-in and never restarts or reconfigures backends |
+P2 can also use its night allowance after 20 minutes of P0 inactivity. P1 and
+P2 combined can never take the fourth slot in this config.
 
-**Current limits:**
+**Localhost isn't P0 by default.** Map your chat client's Bearer token hash to
+`priority = "p0"` in `gateway.api_key_hashes` in a private copy. A priority
+header alone can't promote the example's local caller. From another terminal:
 
-- Host RAM admission gates read live memory on local machines and cgroup-scoped remote memory when `keel collect` runs; remote commands launched outside `systemd --user` scopes keep their full declared RAM reserved until exit.
-- `--remote` requires passwordless SSH and an active `systemd --user` session on the target Linux machine.
-- Queue recovery needs `keel daemon` running as the account that queued the job. A restarted waiter inherits the job's working directory and only the environment variable names listed in `job_env_keep`. Per-job logs under `<state_dir>/jobs/` are not auto-pruned yet.
-- Keep your local `keel.toml`, API keys, and private IP rules out of Git (`.gitignore` already excludes `*.local.toml` and `.env*`).
-- The thermal guard only holds new GPU leases; already-running jobs keep running, and machines without GPU temperature telemetry (such as Apple Silicon) are never held.
+```sh
+curl -fsS \
+  http://127.0.0.1:8888/keel/stats
+```
 
-[Example cluster config](examples/keel.example.toml) · [Example gateway config](examples/gateway.toml) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Apache 2.0 license](LICENSE)
+## Guest jobs
+
+`keel guest` is an experimental, single-tenant option for a dedicated Linux
+NVIDIA host. It runs a disposable Docker container with a read-only root and
+no network. GPU jobs use NVIDIA CDI device 0. Use a direct SSH target without
+a pause window.
+
+| Where | Command |
+| :--- | :--- |
+| Linux host, forced SSH command | `/usr/local/libexec/keel guest relay` |
+| Linux host, independent service | `keel guest watchdog` |
+| Controller, outbound SSH | `keel guest bridge --target gpu-node-2` |
+
+On Linux, protect `/etc/keel-guest.toml` as root. Set `target` to the node
+name, `mapped_uid` to the mapped host UID (at least 65536), and `image` to a
+pinned local Docker image ID with no declared volumes. Guest commands and
+output stay on the Linux host, off the controller's SSH connection.
+
+**Emergency memory guard:** unlike normal RAM admission, the guest watchdog
+checks once a second and attempts to remove the worker if `MemAvailable` falls
+below `floor_kb` or can't be read. Test isolation, cleanup and watchdog timing
+on your hardware before granting access to the guest socket.
+
+## Security and development
+
+Keel is experimental. Keep the console and gateway on loopback unless you
+trust the network. Keep config, job logs, command arguments and saved
+environment values private. Report vulnerabilities through the
+[security policy](SECURITY.md), not a public issue.
+
+```sh
+cargo test --lib
+```
+
+[All examples](examples/) · [Contributing](CONTRIBUTING.md) ·
+[Apache-2.0 license](LICENSE)
