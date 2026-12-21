@@ -485,6 +485,10 @@ pub struct NodeConfig {
     /// VRAM usage threshold in MiB above which an unleased Linux NVIDIA GPU is flagged as externally busy
     /// even when `--query-compute-apps` hides another user's PIDs. Defaults to 2000 MiB; set `0` to disable.
     pub external_gpu_mem_mb: Option<u64>,
+    /// macOS: with no lease, Metal allocation above `resident_baseline_gb` plus this many GB is
+    /// flagged as external GPU work. Default 40; raise it on hosts whose own CI (simulators)
+    /// allocates more than that, or shared leases are refused whenever CI is busy.
+    pub metal_alloc_slack_gb: Option<f64>,
     pub ram_total_gb: Option<f64>,
     pub ram_safety_margin_gb: f64,
     /// Portability default is 28% of detected RAM; a GB override takes precedence.

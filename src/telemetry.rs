@@ -1028,6 +1028,7 @@ pub fn detect_mac_external_gpu_apps(
         gpu_util_pct,
         metal_alloc_gb,
         resident_baseline_gb,
+        DEFAULT_METAL_ALLOC_SLACK_GB,
         any_mac_service_running,
     )
 }
@@ -1053,9 +1054,14 @@ pub fn detect_mac_external_gpu_apps_with_tree(
         gpu_util_pct,
         metal_alloc_gb,
         resident_baseline_gb,
+        DEFAULT_METAL_ALLOC_SLACK_GB,
         any_mac_service_running,
     )
 }
+
+/// macOS: with no lease, Metal allocation above `resident_baseline_gb` plus this many GB is
+/// flagged as external GPU work (node override: `metal_alloc_slack_gb`).
+pub const DEFAULT_METAL_ALLOC_SLACK_GB: f64 = 40.0;
 
 /// Shells and process launchers, by executable basename: never GPU work themselves.
 const LAUNCHER_BASENAMES: &[&str] = &[
@@ -1103,6 +1109,7 @@ fn detect_mac_external_gpu_apps_impl(
     gpu_util_pct: Option<f64>,
     metal_alloc_gb: Option<f64>,
     resident_baseline_gb: f64,
+    alloc_slack_gb: f64,
     any_mac_service_running: bool,
 ) -> (Vec<ComputeApp>, Option<String>) {
     let mut rows: Vec<(u32, u32, u32, u64, String)> = Vec::new();
@@ -1220,7 +1227,7 @@ fn detect_mac_external_gpu_apps_impl(
             }
         }
         if let Some(alloc) = metal_alloc_gb
-            .filter(|&a| resident_baseline_gb > 0.0 && a > resident_baseline_gb + 40.0)
+            .filter(|&a| resident_baseline_gb > 0.0 && a > resident_baseline_gb + alloc_slack_gb)
         {
             return (apps, Some(format!("external/manual GPU memory {alloc:.1} GB above baseline {resident_baseline_gb:.0} GB")));
         }
@@ -1434,14 +1441,18 @@ pub fn probe_mac_hardware_inline(
     );
     let ps_out =
         run_stdout("/bin/ps", &["-axo", "pid=,ppid=,pgid=,rss=,args="]).unwrap_or_default();
-    let (apps, ext_reason) = detect_mac_external_gpu_apps_with_tree(
+    let (apps, ext_reason) = detect_mac_external_gpu_apps_impl(
         &ps_out,
+        true,
         resident_patterns,
         gpu_hints,
         lease,
         gpu_util,
         metal_alloc,
         node_cfg.resident_baseline_gb,
+        node_cfg
+            .metal_alloc_slack_gb
+            .unwrap_or(DEFAULT_METAL_ALLOC_SLACK_GB),
         any_service_running,
     );
     let effective_total = node_cfg
@@ -2775,5 +2786,48 @@ pub async fn run_collector(cfg: &KeelConfig, interval_secs: u64, once: bool) -> 
             _ = tokio::signal::ctrl_c() => return Ok(()),
             _ = sigterm.recv() => return Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod metal_alloc_slack_tests {
+    use super::*;
+
+    // 2026-12-21: macserve CI simulators alone held ~82 GB of Metal allocation on the Studio,
+    // above the fixed baseline + 40 GB, so shared leases were refused whenever CI was busy.
+    #[test]
+    fn node_slack_raises_the_metal_alloc_ceiling() {
+        let flag = |slack: f64| {
+            detect_mac_external_gpu_apps_impl(
+                "",
+                true,
+                &[],
+                &[],
+                None,
+                Some(5.0),
+                Some(81.7),
+                24.0,
+                slack,
+                true,
+            )
+            .1
+        };
+        assert!(flag(DEFAULT_METAL_ALLOC_SLACK_GB).is_some_and(|r| r.contains("81.7 GB")));
+        assert!(flag(110.0).is_none());
+        // Far above the raised ceiling still blocks.
+        let r = detect_mac_external_gpu_apps_impl(
+            "",
+            true,
+            &[],
+            &[],
+            None,
+            Some(5.0),
+            Some(150.0),
+            24.0,
+            110.0,
+            true,
+        )
+        .1;
+        assert!(r.is_some());
     }
 }
