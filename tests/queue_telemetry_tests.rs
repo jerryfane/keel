@@ -442,6 +442,57 @@ fn unified_enqueue_waits_in_single_queue_runs_and_notifies_without_claim_expiry(
 }
 
 #[test]
+fn mac_shell_that_launched_keel_run_is_not_external_gpu_work() {
+    // The launching shell's argv carries the hint ("bench-worker-1" is just an argument), but it
+    // is only waiting on `keel run`; a real unleased bench-worker elsewhere still blocks.
+    let hints = vec!["bench-worker".to_string()];
+    let launcher = "\
+700 1 700 4096 sshd-session: jerry@notty\n\
+701 700 701 2048 zsh -c studio-job run --gpu shared -- ./sweep.sh bench-worker-1\n\
+702 701 701 10240 /Users/jerry/.local/keel/bin/keel run --node studio --gpu shared -- ./sweep.sh bench-worker-1\n";
+    let (apps, reason) = detect_mac_external_gpu_apps_with_tree(
+        launcher,
+        &[],
+        &hints,
+        None,
+        Some(5.0),
+        Some(1.0),
+        32.0,
+        false,
+    );
+    assert!(apps.is_empty(), "launcher shell flagged: {apps:?}");
+    assert!(reason.is_none(), "{reason:?}");
+
+    let with_rogue = format!("{launcher}900 1 900 1048576 /opt/bench/bench-worker --arm 3\n");
+    let (apps, reason) = detect_mac_external_gpu_apps_with_tree(
+        &with_rogue,
+        &[],
+        &hints,
+        None,
+        Some(5.0),
+        Some(1.0),
+        32.0,
+        false,
+    );
+    assert_eq!(apps.len(), 1);
+    assert_eq!(apps[0].pid, 900);
+    assert!(reason.is_some_and(|r| r.contains("pid 900")));
+
+    // Without the ppid column there is no tree, so nothing is excused (unchanged behaviour).
+    let (apps, _) = detect_mac_external_gpu_apps(
+        "701 701 2048 zsh -c studio-job run -- ./sweep.sh bench-worker-1\n",
+        &[],
+        &hints,
+        None,
+        Some(5.0),
+        Some(1.0),
+        32.0,
+        false,
+    );
+    assert_eq!(apps.len(), 1);
+}
+
+#[test]
 fn mac_shared_lease_recognizes_setsid_child_and_blocks_unleased_process() {
     // 1. Unit check: setsid child (pid == pgid != supervisor_pid) and grandchild in sub-pgid are leased;
     //    unrelated process is still external/manual.

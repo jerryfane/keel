@@ -984,6 +984,29 @@ pub fn collect_descendant_pids(roots: &[u32], pid_ppid_pgid: &[(u32, u32, u32)])
     leased
 }
 
+/// Every `keel run` process (including detached `enqueue` waiters) and its ancestors in a
+/// `(pid, ppid, pgid, rss_kib, args)` table. Their argv repeats the job command, but they only
+/// supervise or wait; the job's own processes are descendants and are still checked.
+fn keel_run_ancestor_pids(rows: &[(u32, u32, u32, u64, String)]) -> HashSet<u32> {
+    let parent: HashMap<u32, u32> = rows.iter().map(|r| (r.0, r.1)).collect();
+    let mut out = HashSet::new();
+    for (pid, _, _, _, args) in rows {
+        let mut toks = args.split_whitespace();
+        let is_keel = toks
+            .next()
+            .is_some_and(|exe| exe.rsplit('/').next() == Some("keel"));
+        if !is_keel || !toks.any(|t| t == "run") {
+            continue;
+        }
+        out.insert(*pid);
+        let mut p = parent.get(pid).copied().unwrap_or(0);
+        while p > 1 && out.insert(p) {
+            p = parent.get(&p).copied().unwrap_or(0);
+        }
+    }
+    out
+}
+
 /// Detect unleased Metal/GPU processes on macOS (`ps -axo pid=,pgid=,rss=,args=`).
 #[allow(clippy::too_many_arguments)]
 pub fn detect_mac_external_gpu_apps(
@@ -1084,11 +1107,21 @@ fn detect_mac_external_gpu_apps_impl(
         .map(|&(pid, ppid, pgid, _, _)| (pid, ppid, pgid))
         .collect();
     let leased_pids = collect_descendant_pids(&roots, &tree);
+    // `keel run` and the shell that launched it are waiting on Keel, not using the GPU, even
+    // when a hint appears in their argv (e.g. `zsh -c "keel run ... -- ./bench.sh bench-worker-1"`).
+    let launchers = if has_ppid {
+        keel_run_ancestor_pids(&rows)
+    } else {
+        HashSet::new()
+    };
 
     let mut apps = Vec::new();
     let my_pid = std::process::id();
     for (pid, _, pgid, rss_kib, args) in rows {
-        if pid == my_pid || resident_patterns.iter().any(|p| args.contains(p)) {
+        if pid == my_pid
+            || launchers.contains(&pid)
+            || resident_patterns.iter().any(|p| args.contains(p))
+        {
             continue;
         }
         let low = args.to_ascii_lowercase();
