@@ -478,7 +478,7 @@ fn mac_shell_that_launched_keel_run_is_not_external_gpu_work() {
     assert_eq!(apps[0].pid, 900);
     assert!(reason.is_some_and(|r| r.contains("pid 900")));
 
-    // Without the ppid column there is no tree, so nothing is excused (unchanged behaviour).
+    // A shell is never GPU work, even without the ppid column (no tree to excuse it by).
     let (apps, _) = detect_mac_external_gpu_apps(
         "701 701 2048 zsh -c studio-job run -- ./sweep.sh bench-worker-1\n",
         &[],
@@ -489,7 +489,64 @@ fn mac_shell_that_launched_keel_run_is_not_external_gpu_work() {
         32.0,
         false,
     );
+    assert!(apps.is_empty(), "shell flagged without a tree: {apps:?}");
+    // ...but the GPU binary itself still is.
+    let (apps, _) = detect_mac_external_gpu_apps(
+        "900 900 1048576 /opt/bench/bench-worker --arm 3\n",
+        &[],
+        &hints,
+        None,
+        Some(5.0),
+        Some(1.0),
+        32.0,
+        false,
+    );
     assert_eq!(apps.len(), 1);
+}
+
+#[test]
+fn mac_orphaned_wrapper_shell_is_not_external_gpu_work() {
+    // 2026-12-21: a detached studio-exclusive wrapper (ppid 1, parent ssh gone) carried
+    // "bench-worker" in its argv while waiting for its window; preflight called it an
+    // external GPU process and froze the whole queue, including its own lease.
+    let hints: Vec<String> = ["omlx-server", "bench-worker", "benchd", "mlx_lm"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let ps = "\
+41334 1 41334 3072 /bin/bash /Users/jerry/.local/keel/bin/studio-exclusive --role mlxfast --max 30 --ram 40 -- env BIN=bench-worker-dc2678a8 BIN_B=bench-worker-iter26-dc26 bash /tmp/ws.sh\n\
+41400 1 41400 2048 -zsh -c nohup bash -c 'benchd --serve' &\n\
+41500 1 41500 2048 /usr/bin/env BIN=bench-worker-x ./run.sh\n\
+41600 1 41600 2048 nohup ./bench-worker-dc2678a8 --case 1\n";
+    let (apps, reason) = detect_mac_external_gpu_apps_with_tree(
+        ps,
+        &[],
+        &hints,
+        None,
+        Some(5.0),
+        Some(1.0),
+        32.0,
+        false,
+    );
+    assert!(apps.is_empty(), "launcher flagged: {apps:?}");
+    assert!(reason.is_none(), "{reason:?}");
+
+    // A real GPU process, binary or interpreter module, still blocks.
+    let ps = "\
+900 1 900 1048576 /tmp/bench-worker-dc2678a8 --case 1\n\
+901 1 901 1048576 /usr/bin/python3 -m mlx_lm.generate --model q\n";
+    let (apps, _) = detect_mac_external_gpu_apps_with_tree(
+        ps,
+        &[],
+        &hints,
+        None,
+        Some(5.0),
+        Some(1.0),
+        32.0,
+        false,
+    );
+    let pids: Vec<u32> = apps.iter().map(|a| a.pid).collect();
+    assert_eq!(pids, vec![900, 901]);
 }
 
 #[test]

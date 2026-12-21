@@ -1057,6 +1057,42 @@ pub fn detect_mac_external_gpu_apps_with_tree(
     )
 }
 
+/// Shells and process launchers, by executable basename: never GPU work themselves.
+const LAUNCHER_BASENAMES: &[&str] = &[
+    "bash",
+    "sh",
+    "zsh",
+    "dash",
+    "ksh",
+    "fish",
+    "tcsh",
+    "csh",
+    "env",
+    "nohup",
+    "ssh",
+    "sshd",
+    "sudo",
+    "timeout",
+    "gtimeout",
+    "caffeinate",
+    "script",
+    "screen",
+    "tmux",
+    "login",
+    "time",
+    "xargs",
+    "nice",
+    "taskpolicy",
+];
+
+fn is_launcher_process(args: &str) -> bool {
+    let exe = args.split_whitespace().next().unwrap_or("");
+    let base = exe.rsplit('/').next().unwrap_or(exe);
+    // Login shells show as `-zsh`.
+    let base = base.strip_prefix('-').unwrap_or(base);
+    LAUNCHER_BASENAMES.contains(&base)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn detect_mac_external_gpu_apps_impl(
     ps_out: &str,
@@ -1122,6 +1158,12 @@ fn detect_mac_external_gpu_apps_impl(
             || launchers.contains(&pid)
             || resident_patterns.iter().any(|p| args.contains(p))
         {
+            continue;
+        }
+        // A shell or launcher only waits on its children: a hint in its argv
+        // (`bash -c "... bench-worker ..."`, a detached `studio-exclusive -- env BIN=bench-worker`
+        // whose parent died) is not GPU work. The GPU process it starts is matched by itself.
+        if is_launcher_process(&args) {
             continue;
         }
         let low = args.to_ascii_lowercase();
