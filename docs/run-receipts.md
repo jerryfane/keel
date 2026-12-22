@@ -61,11 +61,12 @@ your own account in the configured lock directory.
 | `end.reason` | See below. |
 | `end.keel_exit_code` | What `keel run` exited with; null when it reported an error instead. |
 | `end.command_exit_code`, `end.command_signal` | The command's own status, only when the supervisor collected it. With `--remote` this is the status of the local `ssh` process. |
-| `end.command_ended_at` | When the supervisor saw the command end. It looks ten times a second, so the command can have ended up to about 0.1 s earlier. |
+| `end.command_ended_at` | When the supervisor collected the command's exit status. It looks at least ten times a second, so the command normally ended at most about 0.1 s earlier. Null when it got no status. |
 | `end.locks_dropped_at` | Read right after the supervisor dropped its own locks. Null without a grant. |
-| `end.released_at` | When nothing held the lease any more. Equal to `locks_dropped_at` when no process of the command was left at that moment, which makes it exact. If the two differ, leftover processes vanished in between and the release happened somewhere between the two times. Null without a grant and with leftover processes. |
+| `end.released_at` | When nothing held the lease any more. Equal to `locks_dropped_at` when no other process had the lease's locks at that moment. If the two differ, the last such process let go somewhere between the two times. Null without a grant, with leftover processes, when that could not be checked, and with `remote_unverified`. |
 | `end.held_ms` | From `granted_at` to `released_at` on the monotonic clock. Null whenever `released_at` is. |
-| `end.leftover_processes` | Processes of the command were still alive after the supervisor let go. They inherited the locks, so the lease can still be held. A process that moved to its own process group is not seen. |
+| `end.leftover_processes` | True when a process started by the command still held the lease's inherited locks, also one that detached itself. The lease is then still held. Null without a grant or when it could not be checked. |
+| `end.remote_unverified` | True when Keel could not verify that the `--remote` command stopped, for example after a network failure. It can still be running, and Keel fences the target. `reason` then only describes the local `ssh` process. |
 
 ### End reasons
 
@@ -105,8 +106,10 @@ tell the two apart, so both are `interrupted`.
 - After a power loss or a system crash the last steps can be missing or the file can be unreadable. An `unknown`
   receipt without a grant is therefore not proof that nothing was granted.
 - Runs from before this feature have no receipt, and none is created for them.
-- A receipt that cannot be written never stops or changes a run. Keel prints a warning. No receipt
-  is therefore not proof that there was no run.
+- A receipt that cannot be written never stops a run or changes its exit code. Keel prints a
+  warning. No receipt is therefore not proof that there was no run.
+- When processes are left behind, `keel run` waits up to 0.1 s for them before it exits. Its own
+  locks are already dropped then.
 - A run refused before it entered the queue (bad arguments, duplicate `--job-key`) has no receipt.
 - Receipts are ordinary files of the submitting account (mode 0600), not signed. They are evidence
   against mistakes, not against someone with that account.

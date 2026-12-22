@@ -7,10 +7,11 @@ use crate::jobs::{
     plan_recovery, waiter_liveness, waiter_looks_gone, JobRecord, JobState, JobStore, JobSummary,
     Liveness, RecoveryAction, MAX_JOB_ATTEMPTS, RECORD_VERSION,
 };
+use crate::lease_holders::LeaseHolders;
 use crate::memory;
 pub use crate::notify::NotifyHook;
 use crate::notify::{self, NoticeContext};
-use crate::receipts::{EndReason, Ending, Leftovers, NewReceipt, ReceiptWriter, Request};
+use crate::receipts::{EndReason, Ended, Ending, NewReceipt, ReceiptWriter, Release, Request};
 pub use crate::scheduler::{
     check_pause_window_fit, decide, decide_single_request, effective_priority, verify_ram_budget,
     Action, ActiveLease, ClusterSnapshot, DeferReason, FatalReason, FenceReason, GpuMode,
@@ -36,7 +37,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -2372,6 +2373,7 @@ fn spawn_leased_child(
     layouts: &[TargetLayout],
     tickets: &[HeldTicket],
     acquired: &AcquiredLease,
+    holders_fd: Option<RawFd>,
     max_until: i64,
 ) -> Result<Child, String> {
     let lock_root = cfg.effective_lock_dir();
@@ -2402,6 +2404,7 @@ fn spawn_leased_child(
         .collect();
     inherit_fds.extend(tickets.iter().map(|t| t.file.as_raw_fd()));
     inherit_fds.extend(prep.job_key.iter().map(KeyGuard::fd));
+    inherit_fds.extend(holders_fd);
 
     let cuda_visible_devices: Option<String> = if prep.gpu_mode != GpuMode::None {
         let mut indices = Vec::with_capacity(prep.targets.len());
@@ -2537,8 +2540,8 @@ fn spawn_leased_child(
 }
 
 /// `keel run`'s exit code with what the supervisor knows about the command's end.
-fn ended(reason: EndReason, code: i32, status: Option<ExitStatus>) -> (i32, Ending) {
-    (code, Ending::of_command(reason, code, status))
+fn ended(reason: EndReason, code: i32, end: Option<Ended>) -> (i32, Ending) {
+    (code, Ending::of_command(reason, code, end))
 }
 
 fn monitor_child(
@@ -2591,7 +2594,7 @@ fn monitor_child(
                 yield_grace.as_secs()
             );
             let status = terminate_child_pgroup(child, yield_grace);
-            let code = status.and_then(|s| s.code()).unwrap_or(EXIT_YIELD);
+            let code = status.and_then(|e| e.status.code()).unwrap_or(EXIT_YIELD);
             return ended(EndReason::Yielded, code, status);
         }
         if !prep.pause_watchers.is_empty() && last_pause_recheck.elapsed() >= pause_recheck_every {
@@ -2620,7 +2623,8 @@ fn monitor_child(
         }
         match child.try_wait() {
             Ok(Some(st)) => {
-                return ended(EndReason::CommandExited, st.code().unwrap_or(1), Some(st))
+                let code = st.code().unwrap_or(1);
+                return ended(EndReason::CommandExited, code, Some(Ended::now(st)));
             }
             Ok(None) => {}
             Err(e) => {
@@ -2684,15 +2688,16 @@ fn check_running_pause_windows(
     None
 }
 
-fn cleanup_remote_scope(cfg: &KeelConfig, prep: &PreparedRun, max_until: i64) {
+/// False when the remote command may still run: its target is then fenced.
+fn cleanup_remote_scope(cfg: &KeelConfig, prep: &PreparedRun, max_until: i64) -> bool {
     let (Some(host), Some(unit)) = (&prep.remote_host, &prep.remote_unit) else {
-        return;
+        return true;
     };
     let (lock_root, lock_group) = (cfg.effective_lock_dir(), cfg.lock_group.as_deref());
     for attempt in 0..3 {
         if matches!(stop_and_verify_remote_scope(cfg, host, unit), Ok(true)) {
             remove_remote_scope_record(lock_root, lock_group, &prep.lease_id);
-            return;
+            return true;
         }
         if attempt < 2 {
             std::thread::sleep(Duration::from_secs(2));
@@ -2715,6 +2720,7 @@ fn cleanup_remote_scope(cfg: &KeelConfig, prep: &PreparedRun, max_until: i64) {
         },
     );
     eprintln!("[keel] WARNING: remote scope {unit} on {host} unverified; target fenced");
+    false
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3144,7 +3150,7 @@ fn run_lease_inner(
                 if let Some(r) = receipt.take() {
                     r.close(
                         Ending::without_command(EndReason::QueueError, None, &e),
-                        Leftovers::None,
+                        Release::NotGranted,
                     );
                 }
                 fail_before_start(cfg, &prep, &e, notify_hook);
@@ -3174,7 +3180,7 @@ fn run_lease_inner(
                 };
                 r.close(
                     Ending::without_command(reason, Some(code), detail),
-                    Leftovers::None,
+                    Release::NotGranted,
                 );
             }
             return Ok(close_before_start(cfg, &prep, code, notify_hook));
@@ -3184,7 +3190,7 @@ fn run_lease_inner(
             if let Some(r) = receipt.take() {
                 r.close(
                     Ending::without_command(EndReason::QueueError, None, &e),
-                    Leftovers::None,
+                    Release::NotGranted,
                 );
             }
             fail_before_start(cfg, &prep, &e, notify_hook);
@@ -3217,16 +3223,25 @@ fn run_lease_inner(
             return Err(e);
         }
     }
-    let mut child = match spawn_leased_child(cfg, &prep, &layouts, &tickets, &acquired, max_until) {
+    let mut holders = receipt.as_ref().and_then(|_| LeaseHolders::watch());
+    let spawned = spawn_leased_child(
+        cfg,
+        &prep,
+        &layouts,
+        &tickets,
+        &acquired,
+        holders.as_ref().and_then(LeaseHolders::inherited_fd),
+        max_until,
+    );
+    let mut child = match spawned {
         Ok(c) => c,
         Err(e) => {
             drop(acquired);
             drop(tickets);
-            if let Some(mut r) = receipt.take() {
-                r.locks_dropped();
+            if let Some(r) = receipt.take() {
                 r.close(
                     Ending::without_command(EndReason::StartFailed, None, &e),
-                    Leftovers::None,
+                    Release::released_now(),
                 );
             }
             fail_before_start(cfg, &prep, &e, notify_hook);
@@ -3257,7 +3272,7 @@ fn run_lease_inner(
     let (exit_code, ending) = monitor_child(
         cfg, &prep, &layouts, &tickets, &acquired, &mut child, limit_from,
     );
-    cleanup_remote_scope(cfg, &prep, max_until);
+    let remote_verified = cleanup_remote_scope(cfg, &prep, max_until);
     if prep.gpu_mode == GpuMode::Exclusive {
         for (layout, ticket) in layouts.iter().zip(tickets.iter()) {
             clear_holder_json(&layout.state_dir, &ticket.meta.ticket);
@@ -3265,17 +3280,9 @@ fn run_lease_inner(
     }
     drop(acquired);
     drop(tickets);
-    if let Some(mut r) = receipt.take() {
-        r.locks_dropped();
-        let pgid = child.id() as i32;
-        let leftovers = if !pgroup_alive(pgid) {
-            Leftovers::None
-        } else if pgroup_gone_within(pgid, Duration::from_millis(500)) {
-            Leftovers::Vanished
-        } else {
-            Leftovers::Remain
-        };
-        r.close(ending, leftovers);
+    if let Some(r) = receipt.take() {
+        let release = Release::after_drop(holders.as_mut(), remote_verified);
+        r.close(ending, release);
     }
     if prep.release_requested() {
         let detail = format!("released while running (exit {exit_code})");
@@ -3339,34 +3346,22 @@ pub(crate) fn pgroup_alive(pgid: i32) -> bool {
         || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
-/// Killed processes need a moment to disappear.
-fn pgroup_gone_within(pgid: i32, limit: Duration) -> bool {
-    let end = Instant::now() + limit;
-    while pgroup_alive(pgid) {
-        if Instant::now() >= end {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    true
-}
-
-fn terminate_child_pgroup(child: &mut Child, grace: Duration) -> Option<ExitStatus> {
+fn terminate_child_pgroup(child: &mut Child, grace: Duration) -> Option<Ended> {
     let pgid = child.id() as i32;
     unsafe { libc::killpg(pgid, libc::SIGTERM) };
     let end = Instant::now() + grace;
-    let mut status = None;
+    let mut ended = None;
     while Instant::now() < end {
-        if let Ok(Some(st)) = child.try_wait() {
-            status = Some(st);
+        if ended.is_none() {
+            ended = child.try_wait().ok().flatten().map(Ended::now);
         }
         if !pgroup_alive(pgid) {
-            return status;
+            return ended;
         }
         std::thread::sleep(Duration::from_millis(25));
     }
     unsafe { libc::killpg(pgid, libc::SIGKILL) };
-    child.wait().ok()
+    ended.or_else(|| child.wait().ok().map(Ended::now))
 }
 
 // ---------------------------------------------------------------------------

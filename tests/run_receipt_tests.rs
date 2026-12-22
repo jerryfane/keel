@@ -301,6 +301,84 @@ fn command_that_cannot_start_is_granted_then_start_failed() {
     assert!(r["end"]["released_at"].is_string());
 }
 
+/// A process that left the command's process group still holds the locks it inherited.
+#[test]
+fn detached_descendant_means_no_claimed_release() {
+    let rig = Rig::new();
+    let pid_file = rig.tmp.path().join("pid");
+    // `setsid` is no macOS command; perl's is on both systems.
+    let script = format!(
+        "perl -MPOSIX -e 'exit if fork; setsid; open F, q(>), q({}); print F $$; close F; sleep 60'; \
+         while [ ! -s '{}' ]; do sleep 0.05; done",
+        pid_file.display(),
+        pid_file.display()
+    );
+    rig.run(&["--lease-id", LEASE], &script).wait().unwrap();
+    let end = rig.only(LEASE)["receipt"]["end"].clone();
+    // The lease really is still held: the next run cannot get it.
+    let next = rig.run(&["--timeout", "1s"], "true").wait().unwrap().code();
+    let pid: i32 = fs::read_to_string(pid_file).unwrap().parse().unwrap();
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    assert_eq!(next, Some(124));
+    assert_eq!(end["leftover_processes"], true);
+    assert_eq!(end["released_at"], Value::Null);
+    assert_eq!(end["held_ms"], Value::Null);
+}
+
+/// The next run takes the lease at once; that must not look like a leftover of the first.
+#[test]
+fn release_is_claimed_although_the_next_run_already_holds_the_lease() {
+    let rig = Rig::new();
+    let mut first = rig.run(&["--lease-id", LEASE], "exec sleep 1");
+    rig.wait_status(LEASE, "running");
+    let next = "keel-00000000000000a2";
+    let mut second = rig.run(&["--lease-id", next], "exec sleep 60");
+    first.wait().unwrap();
+    let end = rig.only(LEASE)["receipt"]["end"].clone();
+    assert_eq!(end["leftover_processes"], false);
+    assert_eq!(end["released_at"], end["locks_dropped_at"]);
+    rig.wait_status(next, "running");
+    signal(&second, libc::SIGTERM);
+    second.wait().unwrap();
+}
+
+#[test]
+fn unverified_remote_command_means_no_claimed_release() {
+    let rig = Rig::new();
+    let config = rig.tmp.path().join("keel.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    // A reserved name that never resolves: the remote end stays unknown.
+    fs::write(
+        &config,
+        text.replace("ssh_host = \"gpu-1\"", "ssh_host = \"keel-test.invalid\""),
+    )
+    .unwrap();
+    rig.run(&["--lease-id", LEASE, "--remote"], "true")
+        .wait()
+        .unwrap();
+    let end = rig.only(LEASE)["receipt"]["end"].clone();
+    assert_eq!(end["remote_unverified"], true);
+    assert!(end["locks_dropped_at"].is_string());
+    assert_eq!(end["released_at"], Value::Null);
+    assert_eq!(end["held_ms"], Value::Null);
+}
+
+/// The command ends at once on SIGTERM, a process of its group only after two seconds.
+#[test]
+fn command_end_is_not_delayed_by_the_rest_of_its_group() {
+    let rig = Rig::new();
+    let script = "(trap '' TERM; sleep 2) & exec sleep 60";
+    let mut run = rig.run(&["--lease-id", LEASE], script);
+    rig.wait_status(LEASE, "running");
+    std::thread::sleep(Duration::from_millis(300));
+    signal(&run, libc::SIGTERM);
+    run.wait().unwrap();
+    let end = rig.only(LEASE)["receipt"]["end"].clone();
+    assert_eq!(end["command_signal"], 15);
+    let lag = secs_between(&end["command_ended_at"], &end["locks_dropped_at"]);
+    assert!(lag >= 1, "{end}");
+}
+
 #[test]
 fn surviving_background_process_means_no_claimed_release() {
     let rig = Rig::new();

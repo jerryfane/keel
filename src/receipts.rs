@@ -9,10 +9,13 @@
 //! `keel daemon`, ever fills in an end for it. A receipt that cannot be written never stops a run.
 
 use crate::config::{KeelConfig, Priority};
+use crate::lease_holders::LeaseHolders;
 use crate::memory::locked_file;
 use crate::queue::{ensure_subdir, is_valid_lease_id};
 use crate::scheduler::GpuMode;
-use crate::telemetry::{atomic_write_fast, atomic_write_unflushed, proc_birth, proc_identity};
+use crate::telemetry::{
+    atomic_write_fast, atomic_write_target, atomic_write_unflushed, proc_birth, proc_identity,
+};
 use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
@@ -20,8 +23,10 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::process::ExitStatus;
+use std::time::{Duration, Instant};
 
 pub const RECEIPTS_DIR: &str = "receipts";
 pub const RECEIPT_SCHEMA: &str = "keel.attached-run-receipt/1";
@@ -33,6 +38,8 @@ pub const MAX_RECEIPTS: usize = 2_000;
 const MAX_RECEIPT_BYTES: u64 = 64 * 1024;
 const MAX_DETAIL_CHARS: usize = 500;
 const MAX_TAGS: usize = 16;
+/// How long a closing run waits for just-killed processes to vanish.
+const LEFTOVER_WAIT: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -129,13 +136,15 @@ pub struct End {
     pub command_ended_at: Option<String>,
     /// When the supervisor dropped its own locks; null without a grant.
     pub locks_dropped_at: Option<String>,
-    /// When nothing held the lease any more: `locks_dropped_at` if no process of the command was
+    /// When nothing held the lease any more: `locks_dropped_at` if no process of the command had
     /// left then, otherwise when the last one was seen gone. Null without a grant or with
     /// `leftover_processes`.
     pub released_at: Option<String>,
     /// Processes of the command were still alive after the supervisor let go. They inherited the
     /// lease's locks, so the lease can still be held.
-    pub leftover_processes: bool,
+    pub leftover_processes: Option<bool>,
+    /// The end of the `--remote` command could not be verified; Keel fenced its target.
+    pub remote_unverified: bool,
     /// Grant to release on the monotonic clock; null whenever `released_at` is.
     pub held_ms: Option<u64>,
     pub closed_at: String,
@@ -240,6 +249,22 @@ pub(crate) struct NewReceipt {
     pub request: Request,
 }
 
+/// A command's exit status and when the supervisor collected it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Ended {
+    pub status: ExitStatus,
+    at: DateTime<Utc>,
+}
+
+impl Ended {
+    pub fn now(status: ExitStatus) -> Self {
+        Self {
+            status,
+            at: Utc::now(),
+        }
+    }
+}
+
 /// How a run ended, before the lease is given up.
 pub(crate) struct Ending {
     pub reason: EndReason,
@@ -264,30 +289,70 @@ impl Ending {
     }
 
     /// The command just ended or was stopped.
-    pub fn of_command(
-        reason: EndReason,
-        keel_exit_code: i32,
-        status: Option<std::process::ExitStatus>,
-    ) -> Self {
-        use std::os::unix::process::ExitStatusExt;
+    pub fn of_command(reason: EndReason, keel_exit_code: i32, end: Option<Ended>) -> Self {
         Self {
             reason,
             detail: None,
             keel_exit_code: Some(keel_exit_code),
-            command_exit_code: status.and_then(|s| s.code()),
-            command_signal: status.and_then(|s| s.signal()),
-            ended_at: Some(Utc::now()),
+            command_exit_code: end.and_then(|e| e.status.code()),
+            command_signal: end.and_then(|e| e.status.signal()),
+            ended_at: end.map(|e| e.at),
         }
     }
 }
 
-/// Processes of the command after the supervisor dropped its locks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Leftovers {
-    None,
-    /// There were some, and they were gone within the wait.
-    Vanished,
-    Remain,
+type Moment = (Instant, DateTime<Utc>);
+
+fn moment() -> Moment {
+    (Instant::now(), Utc::now())
+}
+
+/// What became of the lease.
+pub(crate) enum Release {
+    NotGranted,
+    Dropped {
+        /// The supervisor dropped its own locks.
+        at: Moment,
+        /// Nothing held the lease any more; `None` when that was not seen.
+        released: Option<Moment>,
+        /// Whether a process still held the inherited locks; `None` when it could not be checked.
+        leftovers: Option<bool>,
+        remote_unverified: bool,
+    },
+}
+
+impl Release {
+    /// The locks were just dropped and no process had inherited them.
+    pub fn released_now() -> Self {
+        let now = moment();
+        Self::Dropped {
+            at: now,
+            released: Some(now),
+            leftovers: Some(false),
+            remote_unverified: false,
+        }
+    }
+
+    /// The locks were just dropped; `holders` tells whether a process of the command still has them.
+    pub fn after_drop(holders: Option<&mut LeaseHolders>, remote_verified: bool) -> Self {
+        let at = moment();
+        let (gone, seen) = match holders {
+            None => (None, at),
+            Some(h) => {
+                if h.gone_within(Duration::ZERO) {
+                    (Some(true), at)
+                } else {
+                    (Some(h.gone_within(LEFTOVER_WAIT)), moment())
+                }
+            }
+        };
+        Self::Dropped {
+            at,
+            released: (gone == Some(true) && remote_verified).then_some(seen),
+            leftovers: gone.map(|gone| !gone),
+            remote_unverified: !remote_verified,
+        }
+    }
 }
 
 /// The supervisor's handle on its own receipt.
@@ -295,7 +360,6 @@ pub(crate) struct ReceiptWriter {
     path: PathBuf,
     receipt: Receipt,
     granted: Option<Instant>,
-    dropped: Option<(Instant, DateTime<Utc>)>,
 }
 
 impl ReceiptWriter {
@@ -338,7 +402,6 @@ impl ReceiptWriter {
                 end: None,
             },
             granted: None,
-            dropped: None,
         };
         writer.write()?;
         Ok(writer)
@@ -391,17 +454,15 @@ impl ReceiptWriter {
         self.save();
     }
 
-    /// The supervisor just dropped the locks of a granted lease.
-    pub fn locks_dropped(&mut self) {
-        self.dropped = Some((Instant::now(), Utc::now()));
-    }
-
-    pub fn close(mut self, ending: Ending, leftovers: Leftovers) {
-        let now = (Instant::now(), Utc::now());
-        let released = match leftovers {
-            Leftovers::None => self.dropped,
-            Leftovers::Vanished => self.dropped.map(|_| now),
-            Leftovers::Remain => None,
+    pub fn close(mut self, ending: Ending, release: Release) {
+        let (dropped, released, leftovers, remote_unverified) = match release {
+            Release::NotGranted => (None, None, None, false),
+            Release::Dropped {
+                at,
+                released,
+                leftovers,
+                remote_unverified,
+            } => (Some(at), released, leftovers, remote_unverified),
         };
         self.receipt.end = Some(End {
             reason: ending.reason,
@@ -410,13 +471,14 @@ impl ReceiptWriter {
             command_exit_code: ending.command_exit_code,
             command_signal: ending.command_signal,
             command_ended_at: ending.ended_at.map(stamp),
-            locks_dropped_at: self.dropped.map(|(_, at)| stamp(at)),
+            locks_dropped_at: dropped.map(|(_, at)| stamp(at)),
             released_at: released.map(|(_, at)| stamp(at)),
-            leftover_processes: leftovers == Leftovers::Remain,
+            leftover_processes: leftovers,
+            remote_unverified,
             held_ms: released
                 .zip(self.granted)
                 .map(|((end, _), start)| end.duration_since(start).as_millis() as u64),
-            closed_at: stamp(now.1),
+            closed_at: stamp(Utc::now()),
         });
         self.receipt.state = ReceiptState::Closed;
         self.save();
@@ -489,8 +551,8 @@ fn prune_partial_writes(dir: &Path, uid: u32) {
         let name = entry.file_name();
         let partial = name
             .to_str()
-            .and_then(|n| n.strip_prefix('.')?.split_once(".tmp."))
-            .is_some_and(|(target, _)| parse_name(target).is_some());
+            .and_then(atomic_write_target)
+            .is_some_and(|target| parse_name(target).is_some());
         let old = |meta: fs::Metadata| {
             let age = meta.modified().ok().and_then(|t| t.elapsed().ok());
             meta.uid() == uid && age.is_some_and(|age| age.as_secs() > 86_400)
@@ -638,8 +700,7 @@ pub struct Filter {
     pub until: Option<DateTime<Utc>>,
 }
 
-fn view(path: &Path, uid: u32) -> Result<ReceiptView, String> {
-    let mut receipt = read(path, uid)?;
+fn view(path: &Path, uid: u32, mut receipt: Receipt) -> Result<ReceiptView, String> {
     let mut observed = None;
     if receipt.state != ReceiptState::Closed {
         let supervisor = probe(&receipt.supervisor);
@@ -714,7 +775,7 @@ pub fn find(cfg: &KeelConfig, filter: &Filter, limit: usize) -> Result<ReceiptRe
                 report.truncated = true;
                 continue;
             }
-            Ok(_) => match view(&path, uid) {
+            Ok(r) => match view(&path, uid, r) {
                 Ok(v) => {
                     report.matched += 1;
                     report.receipts.push(v);

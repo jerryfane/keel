@@ -136,7 +136,9 @@ fn seeded_damaged_receipts_are_never_accepted_as_another_run() {
     };
     let good = serde_json::to_vec(&sample(lease, run_id, ReceiptState::Running, dead)).unwrap();
     fs::write(&path, &good).unwrap();
-    assert_eq!(view(&path, uid).unwrap().status, RunStatus::Unknown);
+    let read_back = read(&path, uid).unwrap();
+    let status = view(&path, uid, read_back).unwrap().status;
+    assert_eq!(status, RunStatus::Unknown);
     for seed in 1..=300u64 {
         let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
         let mut raw = good.clone();

@@ -3,6 +3,7 @@ pub mod console;
 pub mod gateway;
 mod job_key;
 pub mod jobs;
+mod lease_holders;
 mod memory;
 pub mod notify;
 pub mod queue;

@@ -316,17 +316,7 @@ pub fn parse_ps_uid_lstart_comm(line: &str) -> Option<(u32, String, String)> {
 }
 
 pub fn proc_birth(pid: u32) -> String {
-    // A process's own start time never changes, and one run asks for it several times.
-    static OWN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    let own = pid == std::process::id();
-    if let Some(birth) = OWN.get().filter(|_| own) {
-        return birth.clone();
-    }
-    let birth = proc_identity(pid).map(|(_, _, b)| b).unwrap_or_default();
-    if own && !birth.is_empty() {
-        let _ = OWN.set(birth.clone());
-    }
-    birth
+    proc_identity(pid).map(|(_, _, b)| b).unwrap_or_default()
 }
 
 /// Verify a lease holder PID is still alive. Uses exact `birth` matching when `/proc/<pid>` is
@@ -2481,6 +2471,11 @@ pub(crate) fn atomic_write_fast(path: &Path, content: &[u8], mode: u32) -> Resul
 /// Like `atomic_write`, without any flush: safe against a crash of the process only.
 pub(crate) fn atomic_write_unflushed(path: &Path, content: &[u8], mode: u32) -> Result<(), String> {
     atomic_write_with(path, content, mode, |_| Ok(()))
+}
+
+/// The file name an interrupted atomic write was meant for, if `name` is its temporary file.
+pub(crate) fn atomic_write_target(name: &str) -> Option<&str> {
+    Some(name.strip_prefix('.')?.split_once(".tmp.")?.0)
 }
 
 fn atomic_write_with(

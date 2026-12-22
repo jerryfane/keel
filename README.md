@@ -82,8 +82,9 @@ keel queue --history
 - `--job-key` blocks duplicate queued or running work for the same account
   and lock directory. Use `keel release "$id"` to cancel a queued job.
 - Every attached `keel run` leaves a receipt: what was asked, what was granted,
-  when the lease expires, and why and when it ended. Read it with
-  `keel receipt "$id"` or `keel receipt --job-key eval`. See
+  when the lease expires, and why and when it ended. After
+  `keel run --job-key bench …`, read it with `keel receipt --job-key bench`.
+  Queued jobs are in `keel queue --history` instead. See
   [the receipt contract](docs/run-receipts.md).
 - Run `keel daemon` as the submitting user to restart lost waiters, clean up
   orphaned remote scopes and retry notifications. It doesn't replay jobs
