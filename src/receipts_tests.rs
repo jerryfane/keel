@@ -111,14 +111,25 @@ fn count_limit_drops_the_oldest_and_leaves_room_for_the_new_receipt() {
         let name = format!("keel-0000000000000001.{}-1.json", 1_000_000 + i);
         fs::write(dir.path().join(name), "").unwrap();
     }
-    prune(dir.path(), uid, 1_000_000);
+    // A cleanup is skipped while another holds its lock, and a child that a parallel test is just
+    // starting can hold this one for a moment.
+    let prune_to_limit = || {
+        for _ in 0..200 {
+            prune(dir.path(), uid, 1_000_000);
+            if list(dir.path(), uid).unwrap().len() < MAX_RECEIPTS {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+    prune_to_limit();
     let left = list(dir.path(), uid).unwrap();
     assert_eq!(left.len(), MAX_RECEIPTS - 1);
     assert_eq!(left.last().unwrap().0, 1_000_006);
     assert_eq!(pruned_through(dir.path(), uid).unwrap(), Some(1_000_005));
     // A later, smaller cleanup never moves the mark back.
     fs::write(dir.path().join("keel-0000000000000001.5-1.json"), "").unwrap();
-    prune(dir.path(), uid, 1_000_000);
+    prune_to_limit();
     assert_eq!(list(dir.path(), uid).unwrap().len(), MAX_RECEIPTS - 1);
     assert_eq!(pruned_through(dir.path(), uid).unwrap(), Some(1_000_005));
 }
