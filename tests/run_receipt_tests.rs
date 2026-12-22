@@ -345,6 +345,58 @@ fn release_is_claimed_although_the_next_run_already_holds_the_lease() {
     second.wait().unwrap();
 }
 
+/// Without GPU locks nothing is left to hold, whatever the command leaves behind.
+#[test]
+fn cpu_only_run_is_released_although_a_background_process_survives() {
+    let rig = Rig::new();
+    let script = "sleep 30 >/dev/null 2>&1 & echo $! > \"$0\"";
+    let pid_file = rig.tmp.path().join("pid");
+    let status = rig
+        .keel(&["run", "--node", "gpu-1", "--no-preflight", "--ram", "0"])
+        .args(["--gpu", "none", "--lease-id", LEASE])
+        .args(["--", "/bin/sh", "-c", script])
+        .arg(&pid_file)
+        .status()
+        .unwrap();
+    let end = rig.only(LEASE)["receipt"]["end"].clone();
+    let pid: i32 = fs::read_to_string(pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    assert!(status.success());
+    assert_eq!(end["leftover_processes"], false);
+    assert_eq!(end["released_at"], end["locks_dropped_at"]);
+    assert!(end["held_ms"].is_u64());
+}
+
+/// The start notice can block for its three attempts of ten seconds each.
+#[test]
+fn command_is_recorded_before_the_start_notice_is_delivered() {
+    let rig = Rig::new();
+    let go = rig.tmp.path().join("go");
+    let config = rig.tmp.path().join("keel.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    let notifier = format!(
+        "notify_targets = [\"worker\"]\nnotify_command = [\"/bin/sh\", \"-c\", \"until [ -e '{}' ]; do sleep 0.1; done\"]\n{text}",
+        go.display()
+    );
+    fs::write(&config, notifier).unwrap();
+    let begun = Instant::now();
+    let mut run = rig.run(
+        &["--lease-id", LEASE, "--notify", "worker"],
+        "exec sleep 60",
+    );
+    let live = rig.wait_status(LEASE, "running");
+    let waited = begun.elapsed();
+    fs::write(&go, "").unwrap();
+    signal(&run, libc::SIGTERM);
+    run.wait().unwrap();
+    assert!(waited < Duration::from_secs(29), "{waited:?}");
+    assert!(live["receipt"]["command"]["pid"].is_u64(), "{live}");
+}
+
 #[test]
 fn unverified_remote_command_means_no_claimed_release() {
     let rig = Rig::new();

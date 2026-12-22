@@ -334,17 +334,11 @@ impl Release {
     }
 
     /// The locks were just dropped; `holders` tells whether a process of the command still has them.
-    pub fn after_drop(holders: Option<&mut LeaseHolders>, remote_verified: bool) -> Self {
+    pub fn after_drop(holders: &mut LeaseHolders, remote_verified: bool) -> Self {
         let at = moment();
-        let (gone, seen) = match holders {
-            None => (None, at),
-            Some(h) => {
-                if h.gone_within(Duration::ZERO) {
-                    (Some(true), at)
-                } else {
-                    (Some(h.gone_within(LEFTOVER_WAIT)), moment())
-                }
-            }
+        let (gone, seen) = match holders.gone_within(Duration::ZERO) {
+            Some(false) => (holders.gone_within(LEFTOVER_WAIT), moment()),
+            known => (known, at),
         };
         Self::Dropped {
             at,

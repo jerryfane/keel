@@ -3223,14 +3223,19 @@ fn run_lease_inner(
             return Err(e);
         }
     }
-    let mut holders = receipt.as_ref().and_then(|_| LeaseHolders::watch());
+    let mut holders = match &receipt {
+        None => LeaseHolders::Unwatched,
+        // `--gpu none` takes no locks a process of the command could keep.
+        Some(_) if acquired.active_files.is_empty() && tickets.is_empty() => LeaseHolders::Nobody,
+        Some(_) => LeaseHolders::watch(),
+    };
     let spawned = spawn_leased_child(
         cfg,
         &prep,
         &layouts,
         &tickets,
         &acquired,
-        holders.as_ref().and_then(LeaseHolders::inherited_fd),
+        holders.inherited_fd(),
         max_until,
     );
     let mut child = match spawned {
@@ -3248,6 +3253,11 @@ fn run_lease_inner(
             return Err(e);
         }
     };
+    // Before anything that can block, such as the start notice: the command already runs.
+    let (limit_from, started_at) = (Instant::now(), Utc::now());
+    if let Some(r) = &mut receipt {
+        r.running(child.id(), started_at);
+    }
     if let Some(key) = &mut prep.job_key {
         if let Err(e) = key.record_child(child.id()) {
             eprintln!(
@@ -3265,10 +3275,6 @@ fn run_lease_inner(
     }
 
     maybe_notify(cfg, &prep, &NotifyEvent::Started, notify_hook);
-    let (limit_from, started_at) = (Instant::now(), Utc::now());
-    if let Some(r) = &mut receipt {
-        r.running(child.id(), started_at);
-    }
     let (exit_code, ending) = monitor_child(
         cfg, &prep, &layouts, &tickets, &acquired, &mut child, limit_from,
     );
@@ -3281,7 +3287,7 @@ fn run_lease_inner(
     drop(acquired);
     drop(tickets);
     if let Some(r) = receipt.take() {
-        let release = Release::after_drop(holders.as_mut(), remote_verified);
+        let release = Release::after_drop(&mut holders, remote_verified);
         r.close(ending, release);
     }
     if prep.release_requested() {
