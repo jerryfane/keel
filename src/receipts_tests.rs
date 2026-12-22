@@ -7,6 +7,7 @@ fn sample(lease_id: &str, run_id: &str, state: ReceiptState, supervisor: Process
         lease_id: lease_id.into(),
         run_id: run_id.into(),
         uid: unsafe { libc::getuid() },
+        boot_id: None,
         owner: "worker".into(),
         job_key_sha256: None,
         tags: BTreeMap::new(),
@@ -56,6 +57,7 @@ fn seeded_retention_keeps_recent_and_live_receipts_only() {
         let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
         let dir = tempfile::tempdir().unwrap();
         let mut want = Vec::new();
+        let mut newest_pruned = None;
         for i in 0..rng.next(7) {
             // Ages around the limit, including the exact boundary and clock steps backwards.
             let age = match rng.next(5) {
@@ -78,14 +80,22 @@ fn seeded_retention_keeps_recent_and_live_receipts_only() {
             fs::write(dir.path().join(&name), raw).unwrap();
             if age <= RETENTION_MS || is_live {
                 want.push(name);
+            } else {
+                newest_pruned = newest_pruned.max(Some(now_ms - age));
             }
         }
         fs::write(dir.path().join("not-a-receipt.json"), "x").unwrap();
         want.push("not-a-receipt.json".into());
         prune(dir.path(), uid, now_ms);
+        assert_eq!(
+            pruned_through(dir.path(), uid).unwrap(),
+            newest_pruned,
+            "seed {seed}"
+        );
         let mut have: Vec<String> = fs::read_dir(dir.path())
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|name| !name.starts_with(".prune"))
             .collect();
         have.sort();
         want.sort();
@@ -105,6 +115,12 @@ fn count_limit_drops_the_oldest_and_leaves_room_for_the_new_receipt() {
     let left = list(dir.path(), uid).unwrap();
     assert_eq!(left.len(), MAX_RECEIPTS - 1);
     assert_eq!(left.last().unwrap().0, 1_000_006);
+    assert_eq!(pruned_through(dir.path(), uid).unwrap(), Some(1_000_005));
+    // A later, smaller cleanup never moves the mark back.
+    fs::write(dir.path().join("keel-0000000000000001.5-1.json"), "").unwrap();
+    prune(dir.path(), uid, 1_000_000);
+    assert_eq!(list(dir.path(), uid).unwrap().len(), MAX_RECEIPTS - 1);
+    assert_eq!(pruned_through(dir.path(), uid).unwrap(), Some(1_000_005));
 }
 
 /// Damaged receipt files are reported or skipped, never shown as a run and never a panic.

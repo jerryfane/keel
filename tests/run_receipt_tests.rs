@@ -79,7 +79,11 @@ ssh_host = "gpu-1"
 
     fn files(&self) -> Vec<PathBuf> {
         fs::read_dir(self.tmp.path().join("locks/receipts"))
-            .map(|d| d.map(|e| e.unwrap().path()).collect())
+            .map(|d| {
+                d.map(|e| e.unwrap().path())
+                    .filter(|p| p.extension().is_some_and(|x| x == "json"))
+                    .collect()
+            })
             .unwrap_or_default()
     }
 }
@@ -145,6 +149,8 @@ fn finished_run_records_grant_expiry_release_and_exit() {
     assert_eq!(r["end"]["leftover_processes"], false);
     assert!(secs_between(&grant["granted_at"], &r["end"]["released_at"]) >= 0);
     assert!(r["end"]["held_ms"].is_u64());
+    assert_eq!(r["end"]["released_at"], r["end"]["locks_dropped_at"]);
+    assert!(r["boot_id"].as_str().unwrap().len() >= 32);
     // Found by job key, without storing the key or the command.
     let raw = fs::read_to_string(&rig.files()[0]).unwrap();
     assert!(!raw.contains("secret-key") && !raw.contains("exit 7"));
@@ -310,6 +316,7 @@ fn surviving_background_process_means_no_claimed_release() {
     unsafe { libc::kill(pid, libc::SIGKILL) };
     assert_eq!(end["reason"], "command_exited");
     assert_eq!(end["leftover_processes"], true);
+    assert!(end["locks_dropped_at"].is_string());
     assert_eq!(end["released_at"], Value::Null);
     assert_eq!(end["held_ms"], Value::Null);
 }
@@ -344,6 +351,41 @@ fn concurrent_and_duplicate_runs_keep_separate_receipts() {
     assert_eq!(rig.only(LEASE)["status"], "running");
     signal(&first, libc::SIGTERM);
     first.wait().unwrap();
+}
+
+#[test]
+fn a_list_says_when_it_is_incomplete_and_filters_by_owner_and_time() {
+    let rig = Rig::new();
+    for i in 0..3 {
+        let lease = format!("keel-{:016x}", 0xd0 + i);
+        rig.run(&["--lease-id", &lease, "--gpu", "none"], "true")
+            .wait()
+            .unwrap();
+    }
+    let (_, all) = rig.receipt(&["--owner", "worker"]);
+    assert_eq!(all["matched"], 3);
+    assert_eq!(all["truncated"], false);
+    assert_eq!(all["pruned_through"], Value::Null);
+    let (_, two) = rig.receipt(&["--limit", "2"]);
+    assert_eq!(two["matched"], 3);
+    assert_eq!(two["truncated"], true);
+    assert_eq!(two["receipts"].as_array().unwrap().len(), 2);
+    assert_eq!(rig.receipt(&["--owner", "other"]).0, 1);
+
+    // `--since` includes its own moment, `--until` does not.
+    let newest = all["receipts"][0]["receipt"]["requested_at"]
+        .as_str()
+        .unwrap();
+    assert_eq!(rig.receipt(&["--since", newest]).1["matched"], 1);
+    assert_eq!(rig.receipt(&["--until", newest]).1["matched"], 2);
+
+    // A damaged file is named, also beyond the limit.
+    let name = "keel-00000000000000d0.5-1.json";
+    fs::write(rig.tmp.path().join("locks/receipts").join(name), "{").unwrap();
+    let (_, damaged) = rig.receipt(&["--limit", "1"]);
+    let unreadable = damaged["unreadable"].as_array().unwrap();
+    assert_eq!(unreadable.len(), 1);
+    assert!(unreadable[0].as_str().unwrap().starts_with(name));
 }
 
 #[test]

@@ -9,9 +9,10 @@
 //! `keel daemon`, ever fills in an end for it. A receipt that cannot be written never stops a run.
 
 use crate::config::{KeelConfig, Priority};
+use crate::memory::locked_file;
 use crate::queue::{ensure_subdir, is_valid_lease_id};
 use crate::scheduler::GpuMode;
-use crate::telemetry::{atomic_write, proc_birth, proc_identity};
+use crate::telemetry::{atomic_write_fast, proc_birth, proc_identity};
 use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
@@ -102,6 +103,7 @@ pub struct Request {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Grant {
+    /// Read right after the lease was acquired, before the command starts.
     pub granted_at: String,
     pub targets: Vec<String>,
     pub gpu_mode: GpuMode,
@@ -125,7 +127,11 @@ pub struct End {
     pub command_signal: Option<i32>,
     /// When the supervisor saw the command end.
     pub command_ended_at: Option<String>,
-    /// When the lease was given up; null without a grant or with `leftover_processes`.
+    /// When the supervisor dropped its own locks; null without a grant.
+    pub locks_dropped_at: Option<String>,
+    /// When nothing held the lease any more: `locks_dropped_at` if no process of the command was
+    /// left then, otherwise when the last one was seen gone. Null without a grant or with
+    /// `leftover_processes`.
     pub released_at: Option<String>,
     /// Processes of the command were still alive after the supervisor let go. They inherited the
     /// lease's locks, so the lease can still be held.
@@ -143,6 +149,8 @@ pub struct Receipt {
     /// Unique per run, also when a caller reuses a `--lease-id`.
     pub run_id: String,
     pub uid: u32,
+    /// The system's boot session; null when it could not be read.
+    pub boot_id: Option<String>,
     pub owner: String,
     /// SHA-256 of `--job-key`.
     pub job_key_sha256: Option<String>,
@@ -162,6 +170,29 @@ pub struct Receipt {
 
 fn stamp(t: DateTime<Utc>) -> String {
     t.to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+/// Identifies the running system since its last boot.
+fn boot_id() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    let raw = {
+        let mut buf = [0u8; 64];
+        let mut len = buf.len();
+        let ok = unsafe {
+            libc::sysctlbyname(
+                c"kern.bootsessionuuid".as_ptr(),
+                buf.as_mut_ptr().cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        } == 0;
+        ok.then(|| String::from_utf8_lossy(&buf[..len.min(64)]).into_owned())
+    };
+    #[cfg(not(target_os = "macos"))]
+    let raw = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok();
+    raw.map(|id| id.trim_matches(['\0', '\n', ' ']).to_string())
+        .filter(|id| !id.is_empty())
 }
 
 /// `t + secs`, or `None` for "no limit" and for limits beyond the calendar.
@@ -250,11 +281,21 @@ impl Ending {
     }
 }
 
+/// Processes of the command after the supervisor dropped its locks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Leftovers {
+    None,
+    /// There were some, and they were gone within the wait.
+    Vanished,
+    Remain,
+}
+
 /// The supervisor's handle on its own receipt.
 pub(crate) struct ReceiptWriter {
     path: PathBuf,
     receipt: Receipt,
     granted: Option<Instant>,
+    dropped: Option<(Instant, DateTime<Utc>)>,
 }
 
 impl ReceiptWriter {
@@ -283,6 +324,7 @@ impl ReceiptWriter {
                 lease_id: new.lease_id,
                 run_id,
                 uid,
+                boot_id: boot_id(),
                 owner: new.owner,
                 job_key_sha256: new.job_key_sha256,
                 tags: new.tags,
@@ -296,6 +338,7 @@ impl ReceiptWriter {
                 end: None,
             },
             granted: None,
+            dropped: None,
         };
         writer.write()?;
         Ok(writer)
@@ -304,7 +347,8 @@ impl ReceiptWriter {
     fn write(&self) -> Result<(), String> {
         let mut raw = serde_json::to_vec_pretty(&self.receipt).map_err(|e| e.to_string())?;
         raw.push(b'\n');
-        atomic_write(&self.path, &raw, 0o600)
+        // The first writes happen while the queue or the lease is held up.
+        atomic_write_fast(&self.path, &raw, 0o600)
     }
 
     fn save(&self) {
@@ -343,10 +387,18 @@ impl ReceiptWriter {
         self.save();
     }
 
-    /// Close the receipt. Call it only after the lease's locks were dropped.
-    pub fn close(mut self, ending: Ending, leftover_processes: bool) {
-        let now = Utc::now();
-        let held = self.granted.filter(|_| !leftover_processes);
+    /// The supervisor just dropped the locks of a granted lease.
+    pub fn locks_dropped(&mut self) {
+        self.dropped = Some((Instant::now(), Utc::now()));
+    }
+
+    pub fn close(mut self, ending: Ending, leftovers: Leftovers) {
+        let now = (Instant::now(), Utc::now());
+        let released = match leftovers {
+            Leftovers::None => self.dropped,
+            Leftovers::Vanished => self.dropped.map(|_| now),
+            Leftovers::Remain => None,
+        };
         self.receipt.end = Some(End {
             reason: ending.reason,
             detail: ending.detail,
@@ -354,10 +406,13 @@ impl ReceiptWriter {
             command_exit_code: ending.command_exit_code,
             command_signal: ending.command_signal,
             command_ended_at: ending.ended_at.map(stamp),
-            released_at: held.map(|_| stamp(now)),
-            leftover_processes,
-            held_ms: held.map(|t| t.elapsed().as_millis() as u64),
-            closed_at: stamp(now),
+            locks_dropped_at: self.dropped.map(|(_, at)| stamp(at)),
+            released_at: released.map(|(_, at)| stamp(at)),
+            leftover_processes: leftovers == Leftovers::Remain,
+            held_ms: released
+                .zip(self.granted)
+                .map(|((end, _), start)| end.duration_since(start).as_millis() as u64),
+            closed_at: stamp(now.1),
         });
         self.receipt.state = ReceiptState::Closed;
         self.save();
@@ -443,8 +498,18 @@ fn prune_partial_writes(dir: &Path, uid: u32) {
 }
 
 /// Delete this account's receipts past the age or count limit, never one of a live run.
+///
+/// Remembers how far it got before it deletes, so that a reader can tell a deleted receipt from
+/// one that never existed.
 fn prune(dir: &Path, uid: u32, now_ms: i64) {
+    // Someone else is pruning right now: nothing to do.
+    let Ok(_lock) = locked_file(&dir.join(format!(".prune-{uid}.lock")), true, 0o600) else {
+        return;
+    };
     let Ok(files) = list(dir, uid) else { return };
+    let Ok(mut through) = pruned_through(dir, uid) else {
+        return;
+    };
     for (i, (ms, path)) in files.iter().enumerate() {
         // The receipt about to be written needs a place too.
         if now_ms.saturating_sub(*ms) <= RETENTION_MS && i + 1 < MAX_RECEIPTS {
@@ -453,9 +518,34 @@ fn prune(dir: &Path, uid: u32, now_ms: i64) {
         let live = read(path, uid).is_ok_and(|r| {
             r.state != ReceiptState::Closed && probe(&r.supervisor) != Liveness::Gone
         });
-        if !live {
-            let _ = fs::remove_file(path);
+        if live {
+            continue;
         }
+        if through.is_none_or(|t| *ms > t) {
+            let mark = pruned_path(dir, uid);
+            if atomic_write_fast(&mark, format!("{ms}\n").as_bytes(), 0o600).is_err() {
+                return;
+            }
+            through = Some(*ms);
+        }
+        let _ = fs::remove_file(path);
+    }
+}
+
+fn pruned_path(dir: &Path, uid: u32) -> PathBuf {
+    dir.join(format!(".pruned-{uid}"))
+}
+
+/// Creation time of the newest receipt ever pruned for this account.
+fn pruned_through(dir: &Path, uid: u32) -> Result<Option<i64>, String> {
+    let path = pruned_path(dir, uid);
+    match fs::read_to_string(&path) {
+        Ok(raw) => match raw.trim().parse() {
+            Ok(ms) => Ok(Some(ms)),
+            Err(e) => Err(format!("{}: {e}", path.display())),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", path.display())),
     }
 }
 
@@ -519,9 +609,29 @@ pub struct ReceiptView {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ReceiptReport {
+    /// Readable receipts that fit the filter, including those beyond the limit.
+    pub matched: usize,
+    /// More receipts matched than are listed.
+    pub truncated: bool,
+    /// Retention deleted at least one receipt requested at this time and none requested later;
+    /// null when it never deleted any.
+    pub pruned_through: Option<String>,
     pub receipts: Vec<ReceiptView>,
-    /// Matching files that could not be read as receipts, with the reason.
+    /// Files that could be a match but could not be read as receipts, with the reason.
     pub unreadable: Vec<String>,
+}
+
+/// Which receipts to list; an empty filter lists all.
+#[derive(Debug, Clone, Default)]
+pub struct Filter {
+    pub lease_id: Option<String>,
+    pub job_key: Option<String>,
+    pub tags: BTreeMap<String, String>,
+    pub owner: Option<String>,
+    /// Requested at or after this time.
+    pub since: Option<DateTime<Utc>>,
+    /// Requested before this time.
+    pub until: Option<DateTime<Utc>>,
 }
 
 fn view(path: &Path, uid: u32) -> Result<ReceiptView, String> {
@@ -556,45 +666,69 @@ fn view(path: &Path, uid: u32) -> Result<ReceiptView, String> {
     })
 }
 
-/// Read-only: this account's receipts, newest first, optionally of one lease or one job key, or
-/// with all of the given tags.
-pub fn find(
-    cfg: &KeelConfig,
-    lease_id: Option<&str>,
-    job_key: Option<&str>,
-    tags: &BTreeMap<String, String>,
-    limit: usize,
-) -> Result<ReceiptReport, String> {
+/// Read-only: this account's receipts that fit the filter, newest first.
+pub fn find(cfg: &KeelConfig, filter: &Filter, limit: usize) -> Result<ReceiptReport, String> {
+    let lease_id = filter.lease_id.as_deref();
     if let Some(id) = lease_id.filter(|id| !is_valid_lease_id(id)) {
         return Err(format!("invalid lease ID '{id}'"));
     }
-    let key = job_key.map(crate::job_key::hash).transpose()?;
+    let key = filter
+        .job_key
+        .as_deref()
+        .map(crate::job_key::hash)
+        .transpose()?;
+    // Neither of these ever changes within a receipt.
+    let wanted = |r: &Receipt| {
+        (key.is_none() || r.job_key_sha256 == key)
+            && filter.owner.as_ref().is_none_or(|o| r.owner == *o)
+            && filter.tags.iter().all(|(k, v)| r.tags.get(k) == Some(v))
+    };
     let uid = unsafe { libc::getuid() };
     let dir = cfg.effective_lock_dir().join(RECEIPTS_DIR);
     let mut report = ReceiptReport {
+        matched: 0,
+        truncated: false,
+        pruned_through: None,
         receipts: Vec::new(),
         unreadable: Vec::new(),
     };
-    for (_, path) in list(&dir, uid)? {
-        if report.receipts.len() >= limit {
-            break;
+    for (ms, path) in list(&dir, uid)? {
+        // The file name carries the exact time of `requested_at`.
+        if filter.since.is_some_and(|t| ms < t.timestamp_millis())
+            || filter.until.is_some_and(|t| ms >= t.timestamp_millis())
+        {
+            continue;
         }
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         if lease_id.is_some_and(|id| parse_name(name).is_none_or(|(have, _)| have != id)) {
             continue;
         }
-        // Neither the key nor the tags of a receipt ever change.
-        let wanted = |r: &Receipt| {
-            (key.is_none() || r.job_key_sha256 == key)
-                && tags.iter().all(|(k, v)| r.tags.get(k) == Some(v))
-        };
-        match read(&path, uid).and_then(|r| wanted(&r).then(|| view(&path, uid)).transpose()) {
-            Ok(None) => {}
-            Ok(Some(v)) => report.receipts.push(v),
-            Err(_) if !path.exists() => {} // Pruned meanwhile.
+        match read(&path, uid) {
+            Ok(r) if !wanted(&r) => continue,
+            Ok(_) if report.receipts.len() >= limit => {
+                report.matched += 1;
+                report.truncated = true;
+                continue;
+            }
+            Ok(_) => match view(&path, uid) {
+                Ok(v) => {
+                    report.matched += 1;
+                    report.receipts.push(v);
+                    continue;
+                }
+                Err(e) => report.unreadable.push(format!("{name}: {e}")),
+            },
             Err(e) => report.unreadable.push(format!("{name}: {e}")),
         }
+        // Not damaged, but pruned meanwhile; `pruned_through` tells.
+        if !path.exists() {
+            report.unreadable.pop();
+        }
     }
+    // Read last, so it covers everything pruned while listing.
+    report.pruned_through = pruned_through(&dir, uid)?
+        .and_then(DateTime::from_timestamp_millis)
+        .map(stamp);
     Ok(report)
 }
 

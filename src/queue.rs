@@ -10,7 +10,7 @@ use crate::jobs::{
 use crate::memory;
 pub use crate::notify::NotifyHook;
 use crate::notify::{self, NoticeContext};
-use crate::receipts::{EndReason, Ending, NewReceipt, ReceiptWriter, Request};
+use crate::receipts::{EndReason, Ending, Leftovers, NewReceipt, ReceiptWriter, Request};
 pub use crate::scheduler::{
     check_pause_window_fit, decide, decide_single_request, effective_priority, verify_ram_budget,
     Action, ActiveLease, ClusterSnapshot, DeferReason, FatalReason, FenceReason, GpuMode,
@@ -3144,7 +3144,7 @@ fn run_lease_inner(
                 if let Some(r) = receipt.take() {
                     r.close(
                         Ending::without_command(EndReason::QueueError, None, &e),
-                        false,
+                        Leftovers::None,
                     );
                 }
                 fail_before_start(cfg, &prep, &e, notify_hook);
@@ -3172,7 +3172,10 @@ fn run_lease_inner(
                         "signalled while waiting in the queue",
                     )
                 };
-                r.close(Ending::without_command(reason, Some(code), detail), false);
+                r.close(
+                    Ending::without_command(reason, Some(code), detail),
+                    Leftovers::None,
+                );
             }
             return Ok(close_before_start(cfg, &prep, code, notify_hook));
         }
@@ -3181,7 +3184,7 @@ fn run_lease_inner(
             if let Some(r) = receipt.take() {
                 r.close(
                     Ending::without_command(EndReason::QueueError, None, &e),
-                    false,
+                    Leftovers::None,
                 );
             }
             fail_before_start(cfg, &prep, &e, notify_hook);
@@ -3219,10 +3222,11 @@ fn run_lease_inner(
         Err(e) => {
             drop(acquired);
             drop(tickets);
-            if let Some(r) = receipt.take() {
+            if let Some(mut r) = receipt.take() {
+                r.locks_dropped();
                 r.close(
                     Ending::without_command(EndReason::StartFailed, None, &e),
-                    false,
+                    Leftovers::None,
                 );
             }
             fail_before_start(cfg, &prep, &e, notify_hook);
@@ -3261,9 +3265,17 @@ fn run_lease_inner(
     }
     drop(acquired);
     drop(tickets);
-    if let Some(r) = receipt.take() {
-        let leftover = !pgroup_gone_within(child.id() as i32, Duration::from_millis(500));
-        r.close(ending, leftover);
+    if let Some(mut r) = receipt.take() {
+        r.locks_dropped();
+        let pgid = child.id() as i32;
+        let leftovers = if !pgroup_alive(pgid) {
+            Leftovers::None
+        } else if pgroup_gone_within(pgid, Duration::from_millis(500)) {
+            Leftovers::Vanished
+        } else {
+            Leftovers::Remain
+        };
+        r.close(ending, leftovers);
     }
     if prep.release_requested() {
         let detail = format!("released while running (exit {exit_code})");

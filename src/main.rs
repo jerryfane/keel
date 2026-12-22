@@ -188,6 +188,15 @@ enum Commands {
         /// Only runs with this label; repeat to require several
         #[arg(long = "tag", value_name = "NAME=VALUE")]
         tags: Vec<String>,
+        /// Only runs of this owner
+        #[arg(long)]
+        owner: Option<String>,
+        /// Only runs requested at or after this time (RFC 3339, e.g. 2026-01-31T18:00:00Z)
+        #[arg(long)]
+        since: Option<chrono::DateTime<chrono::Utc>>,
+        /// Only runs requested before this time
+        #[arg(long)]
+        until: Option<chrono::DateTime<chrono::Utc>>,
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
@@ -464,13 +473,21 @@ async fn run_command(
             lease_id,
             job_key,
             tags,
+            owner,
+            since,
+            until,
             limit,
         } => {
             let report = receipts::find(
                 cfg,
-                lease_id.as_deref(),
-                job_key.as_deref(),
-                &receipts::parse_tags(&tags)?,
+                &receipts::Filter {
+                    lease_id,
+                    job_key,
+                    tags: receipts::parse_tags(&tags)?,
+                    owner,
+                    since,
+                    until,
+                },
                 limit,
             )?;
             println!(
