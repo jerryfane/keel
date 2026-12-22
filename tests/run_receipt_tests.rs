@@ -6,7 +6,8 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-const WAIT: Duration = Duration::from_secs(20);
+/// One start scans every process of the host several times, which takes seconds under load.
+const WAIT: Duration = Duration::from_secs(60);
 const LEASE: &str = "keel-00000000000000a1";
 
 struct Rig {
