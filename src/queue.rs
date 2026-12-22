@@ -7,9 +7,11 @@ use crate::jobs::{
     plan_recovery, waiter_liveness, waiter_looks_gone, JobRecord, JobState, JobStore, JobSummary,
     Liveness, RecoveryAction, MAX_JOB_ATTEMPTS, RECORD_VERSION,
 };
+use crate::lease_holders::LeaseHolders;
 use crate::memory;
 pub use crate::notify::NotifyHook;
 use crate::notify::{self, NoticeContext};
+use crate::receipts::{EndReason, Ended, Ending, NewReceipt, ReceiptWriter, Release, Request};
 pub use crate::scheduler::{
     check_pause_window_fit, decide, decide_single_request, effective_priority, verify_ram_budget,
     Action, ActiveLease, ClusterSnapshot, DeferReason, FatalReason, FenceReason, GpuMode,
@@ -27,7 +29,7 @@ pub use crate::telemetry::{proc_birth, proc_identity};
 use crate::thermal::{active_hold, THERMAL_LATCH_MAX_AGE_SECS};
 use chrono::{TimeZone, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -1502,6 +1504,8 @@ pub struct RunOptions {
     pub timeout_secs: u64,
     pub yield_grace_secs: u64,
     pub owner: String,
+    /// Labels for the run's receipt.
+    pub tags: BTreeMap<String, String>,
     pub job_key: Option<String>,
     pub lease_id: Option<String>,
     pub notify: Option<String>,
@@ -1518,6 +1522,7 @@ struct PreparedRun {
     auto_place: bool,
     remote: bool,
     lease_id: String,
+    tags: BTreeMap<String, String>,
     job_key: Option<KeyGuard>,
     safe_owner: String,
     notify_owner: String,
@@ -1579,6 +1584,26 @@ impl PreparedRun {
         };
         self.targets = targets;
         Ok(())
+    }
+
+    fn new_receipt(&self) -> NewReceipt {
+        NewReceipt {
+            lease_id: self.lease_id.clone(),
+            owner: self.safe_owner.clone(),
+            job_key_sha256: self.job_key.as_ref().map(KeyGuard::key_hash),
+            tags: self.tags.clone(),
+            request: Request {
+                targets: self.targets.clone(),
+                auto_place: self.auto_place,
+                gpu_mode: self.gpu_mode,
+                ram_gb: self.ram_gb,
+                priority: self.priority,
+                interruptible: self.interruptible,
+                remote: self.remote,
+                max_secs: self.max_secs,
+                queue_timeout_secs: self.timeout_secs,
+            },
+        }
     }
 
     /// True once `keel release` asked this durable job to stop.
@@ -1654,6 +1679,7 @@ fn prepare_run(cfg: &KeelConfig, opts: &RunOptions) -> Result<PreparedRun, Strin
         auto_place: opts.auto_place,
         remote: opts.remote,
         lease_id,
+        tags: opts.tags.clone(),
         job_key: None,
         safe_owner,
         notify_owner,
@@ -2347,6 +2373,7 @@ fn spawn_leased_child(
     layouts: &[TargetLayout],
     tickets: &[HeldTicket],
     acquired: &AcquiredLease,
+    holders_fd: Option<RawFd>,
     max_until: i64,
 ) -> Result<Child, String> {
     let lock_root = cfg.effective_lock_dir();
@@ -2377,6 +2404,7 @@ fn spawn_leased_child(
         .collect();
     inherit_fds.extend(tickets.iter().map(|t| t.file.as_raw_fd()));
     inherit_fds.extend(prep.job_key.iter().map(KeyGuard::fd));
+    inherit_fds.extend(holders_fd);
 
     let cuda_visible_devices: Option<String> = if prep.gpu_mode != GpuMode::None {
         let mut indices = Vec::with_capacity(prep.targets.len());
@@ -2511,6 +2539,11 @@ fn spawn_leased_child(
     Ok(child)
 }
 
+/// `keel run`'s exit code with what the supervisor knows about the command's end.
+fn ended(reason: EndReason, code: i32, end: Option<Ended>) -> (i32, Ending) {
+    (code, Ending::of_command(reason, code, end))
+}
+
 fn monitor_child(
     cfg: &KeelConfig,
     prep: &PreparedRun,
@@ -2518,8 +2551,8 @@ fn monitor_child(
     tickets: &[HeldTicket],
     acquired: &AcquiredLease,
     child: &mut Child,
-) -> i32 {
-    let start_instant = Instant::now();
+    start_instant: Instant,
+) -> (i32, Ending) {
     let max_dur = Duration::from_secs(acquired.effective_max_secs);
     let yield_grace = Duration::from_secs(prep.yield_grace_secs.max(1));
     let pause_recheck_every = if prep.pause_watchers.iter().all(|(h, _)| h.is_none()) {
@@ -2537,16 +2570,16 @@ fn monitor_child(
                 "[keel] {}: release requested, stopping child gracefully",
                 prep.lease_id
             );
-            terminate_child_pgroup(child, Duration::from_secs(3));
-            return EXIT_SIGNAL;
+            let status = terminate_child_pgroup(child, Duration::from_secs(3));
+            return ended(EndReason::Interrupted, EXIT_SIGNAL, status);
         }
         if STOP_REQUESTED.load(Ordering::SeqCst) {
             eprintln!(
                 "[keel] {}: signal received, stopping child gracefully",
                 prep.lease_id
             );
-            terminate_child_pgroup(child, Duration::from_secs(3));
-            return EXIT_SIGNAL;
+            let status = terminate_child_pgroup(child, Duration::from_secs(3));
+            return ended(EndReason::Interrupted, EXIT_SIGNAL, status);
         }
         if prep.interruptible
             && prep.priority == Priority::P2
@@ -2560,7 +2593,9 @@ fn monitor_child(
                 prep.lease_id,
                 yield_grace.as_secs()
             );
-            return terminate_child_pgroup(child, yield_grace).unwrap_or(EXIT_YIELD);
+            let status = terminate_child_pgroup(child, yield_grace);
+            let code = status.and_then(|e| e.status.code()).unwrap_or(EXIT_YIELD);
+            return ended(EndReason::Yielded, code, status);
         }
         if !prep.pause_watchers.is_empty() && last_pause_recheck.elapsed() >= pause_recheck_every {
             last_pause_recheck = Instant::now();
@@ -2574,8 +2609,8 @@ fn monitor_child(
                     "[keel] {}: {reason}, stopping job immediately",
                     prep.lease_id
                 );
-                terminate_child_pgroup(child, Duration::from_secs(5));
-                return EXIT_TIMEOUT;
+                let status = terminate_child_pgroup(child, Duration::from_secs(5));
+                return ended(EndReason::PauseWindowClosed, EXIT_TIMEOUT, status);
             }
         }
         if pause_until_cap.is_some_and(|u| Utc::now().timestamp() >= u - PAUSE_STOP_BUFFER_I64) {
@@ -2583,16 +2618,19 @@ fn monitor_child(
                 "[keel] {}: pause window closing, stopping job before resume",
                 prep.lease_id
             );
-            terminate_child_pgroup(child, Duration::from_secs(5));
-            return EXIT_TIMEOUT;
+            let status = terminate_child_pgroup(child, Duration::from_secs(5));
+            return ended(EndReason::PauseWindowClosed, EXIT_TIMEOUT, status);
         }
         match child.try_wait() {
-            Ok(Some(st)) => return st.code().unwrap_or(1),
+            Ok(Some(st)) => {
+                let code = st.code().unwrap_or(1);
+                return ended(EndReason::CommandExited, code, Some(Ended::now(st)));
+            }
             Ok(None) => {}
             Err(e) => {
-                terminate_child_pgroup(child, Duration::from_secs(3));
+                let status = terminate_child_pgroup(child, Duration::from_secs(3));
                 eprintln!("[keel] {}: wait error: {e}", prep.lease_id);
-                return 1;
+                return ended(EndReason::WaitError, 1, status);
             }
         }
         if acquired.effective_max_secs > 0 && start_instant.elapsed() >= max_dur {
@@ -2600,8 +2638,8 @@ fn monitor_child(
                 "[keel] {}: hard max TTL ({}s) exceeded",
                 prep.lease_id, acquired.effective_max_secs
             );
-            terminate_child_pgroup(child, Duration::from_secs(3));
-            return EXIT_TIMEOUT;
+            let status = terminate_child_pgroup(child, Duration::from_secs(3));
+            return ended(EndReason::LeaseExpired, EXIT_TIMEOUT, status);
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -2650,15 +2688,16 @@ fn check_running_pause_windows(
     None
 }
 
-fn cleanup_remote_scope(cfg: &KeelConfig, prep: &PreparedRun, max_until: i64) {
+/// False when the remote command may still run: its target is then fenced.
+fn cleanup_remote_scope(cfg: &KeelConfig, prep: &PreparedRun, max_until: i64) -> bool {
     let (Some(host), Some(unit)) = (&prep.remote_host, &prep.remote_unit) else {
-        return;
+        return true;
     };
     let (lock_root, lock_group) = (cfg.effective_lock_dir(), cfg.lock_group.as_deref());
     for attempt in 0..3 {
         if matches!(stop_and_verify_remote_scope(cfg, host, unit), Ok(true)) {
             remove_remote_scope_record(lock_root, lock_group, &prep.lease_id);
-            return;
+            return true;
         }
         if attempt < 2 {
             std::thread::sleep(Duration::from_secs(2));
@@ -2681,6 +2720,7 @@ fn cleanup_remote_scope(cfg: &KeelConfig, prep: &PreparedRun, max_until: i64) {
         },
     );
     eprintln!("[keel] WARNING: remote scope {unit} on {host} unverified; target fenced");
+    false
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3095,12 +3135,24 @@ fn run_lease_inner(
         None
     };
 
+    let mut receipt = if prep.durable.is_none() {
+        ReceiptWriter::create(cfg, prep.new_receipt())
+    } else {
+        None
+    };
+
     let (mut layouts, mut tickets) = if prep.gpu_mode == GpuMode::None {
         (Vec::new(), Vec::new())
     } else {
         match enter_queue(cfg, &prep) {
             Ok(pair) => pair,
             Err(e) => {
+                if let Some(r) = receipt.take() {
+                    r.close(
+                        Ending::without_command(EndReason::QueueError, None, &e),
+                        Release::NotGranted,
+                    );
+                }
                 fail_before_start(cfg, &prep, &e, notify_hook);
                 return Err(e);
             }
@@ -3117,14 +3169,37 @@ fn run_lease_inner(
         // Leave the queue before reporting, so the job never shows as both queued and closed.
         Err(AcquireExit::ExitCode(code)) => {
             drop(tickets);
+            if let Some(r) = receipt.take() {
+                let (reason, detail) = if code == EXIT_TIMEOUT {
+                    (EndReason::QueueTimeout, "no lease within the queue timeout")
+                } else {
+                    (
+                        EndReason::InterruptedBeforeGrant,
+                        "signalled while waiting in the queue",
+                    )
+                };
+                r.close(
+                    Ending::without_command(reason, Some(code), detail),
+                    Release::NotGranted,
+                );
+            }
             return Ok(close_before_start(cfg, &prep, code, notify_hook));
         }
         Err(AcquireExit::Error(e)) => {
             drop(tickets);
+            if let Some(r) = receipt.take() {
+                r.close(
+                    Ending::without_command(EndReason::QueueError, None, &e),
+                    Release::NotGranted,
+                );
+            }
             fail_before_start(cfg, &prep, &e, notify_hook);
             return Err(e);
         }
     };
+    if let Some(r) = &mut receipt {
+        r.granted(&prep.targets, acquired.effective_max_secs);
+    }
 
     let start_ts = Utc::now().timestamp();
     let max_until = start_ts
@@ -3148,13 +3223,41 @@ fn run_lease_inner(
             return Err(e);
         }
     }
-    let mut child = match spawn_leased_child(cfg, &prep, &layouts, &tickets, &acquired, max_until) {
+    let mut holders = match &receipt {
+        None => LeaseHolders::Unwatched,
+        // `--gpu none` takes no locks a process of the command could keep.
+        Some(_) if acquired.active_files.is_empty() && tickets.is_empty() => LeaseHolders::Nobody,
+        Some(_) => LeaseHolders::watch(),
+    };
+    let spawned = spawn_leased_child(
+        cfg,
+        &prep,
+        &layouts,
+        &tickets,
+        &acquired,
+        holders.inherited_fd(),
+        max_until,
+    );
+    let mut child = match spawned {
         Ok(c) => c,
         Err(e) => {
+            drop(acquired);
+            drop(tickets);
+            if let Some(r) = receipt.take() {
+                r.close(
+                    Ending::without_command(EndReason::StartFailed, None, &e),
+                    Release::released_now(),
+                );
+            }
             fail_before_start(cfg, &prep, &e, notify_hook);
             return Err(e);
         }
     };
+    // Before anything that can block, such as the start notice: the command already runs.
+    let (limit_from, started_at) = (Instant::now(), Utc::now());
+    if let Some(r) = &mut receipt {
+        r.running(child.id(), started_at);
+    }
     if let Some(key) = &mut prep.job_key {
         if let Err(e) = key.record_child(child.id()) {
             eprintln!(
@@ -3172,8 +3275,10 @@ fn run_lease_inner(
     }
 
     maybe_notify(cfg, &prep, &NotifyEvent::Started, notify_hook);
-    let exit_code = monitor_child(cfg, &prep, &layouts, &tickets, &acquired, &mut child);
-    cleanup_remote_scope(cfg, &prep, max_until);
+    let (exit_code, ending) = monitor_child(
+        cfg, &prep, &layouts, &tickets, &acquired, &mut child, limit_from,
+    );
+    let remote_verified = cleanup_remote_scope(cfg, &prep, max_until);
     if prep.gpu_mode == GpuMode::Exclusive {
         for (layout, ticket) in layouts.iter().zip(tickets.iter()) {
             clear_holder_json(&layout.state_dir, &ticket.meta.ticket);
@@ -3181,6 +3286,10 @@ fn run_lease_inner(
     }
     drop(acquired);
     drop(tickets);
+    if let Some(r) = receipt.take() {
+        let release = Release::after_drop(&mut holders, remote_verified);
+        r.close(ending, release);
+    }
     if prep.release_requested() {
         let detail = format!("released while running (exit {exit_code})");
         eprintln!("[keel] {}: cancelled ({detail})", prep.lease_id);
@@ -3243,23 +3352,22 @@ pub(crate) fn pgroup_alive(pgid: i32) -> bool {
         || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
-fn terminate_child_pgroup(child: &mut Child, grace: Duration) -> Option<i32> {
+fn terminate_child_pgroup(child: &mut Child, grace: Duration) -> Option<Ended> {
     let pgid = child.id() as i32;
     unsafe { libc::killpg(pgid, libc::SIGTERM) };
     let end = Instant::now() + grace;
-    let mut exit_code = None;
+    let mut ended = None;
     while Instant::now() < end {
-        if let Ok(Some(st)) = child.try_wait() {
-            exit_code = st.code();
+        if ended.is_none() {
+            ended = child.try_wait().ok().flatten().map(Ended::now);
         }
         if !pgroup_alive(pgid) {
-            return exit_code;
+            return ended;
         }
         std::thread::sleep(Duration::from_millis(25));
     }
     unsafe { libc::killpg(pgid, libc::SIGKILL) };
-    let _ = child.wait();
-    exit_code
+    ended.or_else(|| child.wait().ok().map(Ended::now))
 }
 
 // ---------------------------------------------------------------------------
@@ -3327,6 +3435,7 @@ fn enqueue_lease_internal(
         timeout_secs: opts.timeout_secs,
         yield_grace_secs: 30,
         owner: opts.owner.clone(),
+        tags: BTreeMap::new(),
         job_key: None,
         lease_id: Some(generate_lease_id()),
         notify: opts.notify.clone(),
@@ -4300,6 +4409,7 @@ pause_window_ssh_host = "host-a"
                 timeout_secs: 0,
                 yield_grace_secs: 1,
                 owner: "tester".into(),
+                tags: BTreeMap::new(),
                 job_key: None,
                 lease_id: None,
                 notify: None,

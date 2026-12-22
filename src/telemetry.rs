@@ -15,7 +15,7 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
@@ -2453,6 +2453,37 @@ pub fn compute_worth_it_24h(conn: &Connection, now_ts: i64) -> Result<WorthItSum
 static ATOMIC_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 pub fn atomic_write(path: &Path, content: &[u8], mode: u32) -> Result<(), String> {
+    atomic_write_with(path, content, mode, File::sync_all)
+}
+
+/// Like `atomic_write`, without macOS's slow full drive flush: safe against a crash of the
+/// process or the system, but a power loss can undo the write.
+pub(crate) fn atomic_write_fast(path: &Path, content: &[u8], mode: u32) -> Result<(), String> {
+    atomic_write_with(path, content, mode, |f| {
+        if unsafe { libc::fsync(f.as_raw_fd()) } == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    })
+}
+
+/// Like `atomic_write`, without any flush: safe against a crash of the process only.
+pub(crate) fn atomic_write_unflushed(path: &Path, content: &[u8], mode: u32) -> Result<(), String> {
+    atomic_write_with(path, content, mode, |_| Ok(()))
+}
+
+/// The file name an interrupted atomic write was meant for, if `name` is its temporary file.
+pub(crate) fn atomic_write_target(name: &str) -> Option<&str> {
+    Some(name.strip_prefix('.')?.split_once(".tmp.")?.0)
+}
+
+fn atomic_write_with(
+    path: &Path,
+    content: &[u8],
+    mode: u32,
+    sync: fn(&File) -> std::io::Result<()>,
+) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
     }
@@ -2473,7 +2504,7 @@ pub fn atomic_write(path: &Path, content: &[u8], mode: u32) -> Result<(), String
         .mode(mode)
         .open(&tmp)
         .map_err(|e| format!("create tmp {}: {e}", tmp.display()))?;
-    if let Err(e) = f.write_all(content).and_then(|_| f.sync_all()) {
+    if let Err(e) = f.write_all(content).and_then(|_| sync(&f)) {
         let _ = fs::remove_file(&tmp);
         return Err(format!("write tmp {}: {e}", tmp.display()));
     }

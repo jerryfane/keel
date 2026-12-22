@@ -15,6 +15,7 @@ fn shared_run(owner: &str, cmd: &[&str]) -> RunOptions {
         timeout_secs: 5,
         yield_grace_secs: 3,
         owner: owner.into(),
+        tags: Default::default(),
         job_key: None,
         lease_id: None,
         notify: None,
