@@ -151,6 +151,7 @@ impl Rig {
             timeout_secs,
             yield_grace_secs: 1,
             owner: "tester".into(),
+            tags: Default::default(),
             job_key: None,
             lease_id: None,
             notify: None,

@@ -6,6 +6,7 @@ pub mod jobs;
 mod memory;
 pub mod notify;
 pub mod queue;
+pub mod receipts;
 pub mod scheduler;
 pub mod status;
 pub mod telemetry;

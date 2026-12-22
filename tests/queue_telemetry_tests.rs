@@ -155,6 +155,7 @@ fn base_run_opts(targets: Vec<String>, owner: &str, cmd: Vec<String>) -> RunOpti
         timeout_secs: 15,
         yield_grace_secs: 3,
         owner: owner.into(),
+        tags: Default::default(),
         job_key: None,
         lease_id: None,
         notify: None,

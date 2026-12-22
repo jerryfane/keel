@@ -1,0 +1,103 @@
+# Attached run receipts
+
+Schema: `keel.attached-run-receipt/1`
+
+Every `keel run` writes one receipt. The writer is the `keel run` process itself (the
+supervisor), which also holds the lease. `keel enqueue` jobs do not get one: their record is
+in `keel queue --history --json`.
+
+## Reading
+
+```sh
+keel receipt keel-0123456789abcdef    # the runs of one lease
+keel receipt --job-key eval           # runs started with this job key
+keel receipt --tag campaign=qwen4     # runs with this label; repeat --tag to require several
+keel receipt --limit 5                # the newest runs
+```
+
+Reading changes nothing. The output is JSON, newest run first:
+
+- `receipts[].receipt`: the stored receipt, unchanged.
+- `receipts[].status`: `requested`, `granted`, `running`, `closed` or `unknown`.
+- `receipts[].observed`: only for unfinished receipts. What this read saw: whether the supervisor
+  and the command are `alive`, `gone` or `unverifiable`. It is not stored.
+- `unreadable`: files that could not be read as receipts. With `--job-key` or `--tag` it can name
+  files of other runs, because their key and tags could not be checked.
+
+The default limit is 20 runs. To account for every run of a campaign, pass a `--limit` above the
+number you expect.
+
+The exit code is 0 when at least one receipt was found, otherwise 1. You only see receipts of
+your own account in the configured lock directory.
+
+## Fields
+
+| Field | Meaning |
+| --- | --- |
+| `lease_id`, `run_id` | The lease, and this run of it. A reused `--lease-id` gives a second receipt and never overwrites the first. |
+| `owner`, `uid`, `job_key_sha256` | Who asked. The job is bound by the SHA-256 of `--job-key`, null without one. The command line is never stored. |
+| `tags` | Labels given with `keel run --tag NAME=VALUE`, such as a campaign, trial or attempt. Keel gives them no meaning. Up to 16, each name once. |
+| `request` | What was asked, including `max_secs` (`--max`) and `queue_timeout_secs` (`--timeout`). 0 means no limit. |
+| `requested_at`, `queue_deadline_at` | When the run asked, and until when it would wait in the queue. **This is not a lease expiry.** |
+| `grant` | Null until the lease was acquired. Then the targets, GPU mode, RAM and run limit actually granted. A pause window can make `grant.max_secs` shorter than `request.max_secs`. |
+| `grant.started_at`, `grant.lease_expires_at` | When the run limit began to count, and when the lease expires. The expiry is null before the start and when there is no limit. |
+| `supervisor`, `command` | PID and start time of both processes. |
+| `end` | Null until the supervisor closed the receipt. |
+| `end.reason` | See below. |
+| `end.keel_exit_code` | What `keel run` exited with; null when it reported an error instead. |
+| `end.command_exit_code`, `end.command_signal` | The command's own status, only when the supervisor collected it. With `--remote` this is the status of the local `ssh` process. |
+| `end.released_at`, `end.held_ms` | When the lease was given up, written after its locks were dropped, and how long it was held. Null without a grant and with leftover processes. |
+| `end.leftover_processes` | Processes of the command were still alive after the supervisor let go. They inherited the locks, so the lease can still be held. A process that moved to its own process group is not seen. |
+
+### End reasons
+
+| Reason | Granted | Meaning |
+| --- | --- | --- |
+| `queue_timeout` | no | No lease within `--timeout` |
+| `interrupted_before_grant` | no | Signalled while waiting |
+| `queue_error` | no | The queue refused the run |
+| `start_failed` | yes | The command could not be started |
+| `command_exited` | yes | The command ended by itself |
+| `interrupted` | yes | Signalled while running |
+| `lease_expired` | yes | The run limit was reached |
+| `yielded` | yes | Stopped for higher-priority work |
+| `pause_window_closed` | yes | The machine's pause window closed |
+| `wait_error` | yes | The operating system could not report on the command |
+
+`keel release` signals the supervisor of an attached run, exactly like Ctrl-C. The receipt cannot
+tell the two apart, so both are `interrupted`.
+
+## Clocks
+
+- All times ending in `_at` are UTC wall-clock times of the machine running `keel run`, in RFC 3339
+  with milliseconds. A clock correction can make them jump.
+- Keel enforces both limits on the monotonic clock, not on the wall clock. `lease_expires_at` and
+  `queue_deadline_at` are the wall-clock times these limits were due when they were written.
+  Sleep and clock corrections move the real moment.
+- `held_ms` is measured on the monotonic clock. Time asleep is not counted.
+- `released_at` can be up to half a second late, when Keel waits for stopped processes to vanish.
+
+## What is unknown stays unknown
+
+- An unfinished receipt whose supervisor is gone (killed, crash, power loss) reads as `unknown`.
+  Nothing ever adds an end to it, also not `keel daemon`. Do not treat the last known time, the
+  expiry or the time of reading as a release. If `observed.command` is `alive`, the command is still
+  running and still holds the lease.
+- Runs from before this feature have no receipt, and none is created for them.
+- A receipt that cannot be written never stops or changes a run. Keel prints a warning. No receipt
+  is therefore not proof that there was no run.
+- A run refused before it entered the queue (bad arguments, duplicate `--job-key`) has no receipt.
+- Receipts are ordinary files of the submitting account (mode 0600), not signed. They are evidence
+  against mistakes, not against someone with that account.
+
+## Retention
+
+Receipts are kept for 30 days and at most 2,000 per account. Starting an attached run deletes what
+is over a limit, oldest first, but never the receipt of a live run. They are in
+`<lock_dir>/receipts/`. Copy what you need for longer.
+
+## Compatibility
+
+Receipts are an addition. The queue, tickets, job records, `keel why` and `keel queue` are
+unchanged, and an older Keel ignores the directory. Readers must ignore fields they do not know. A
+changed meaning gets a new schema number.
