@@ -329,10 +329,12 @@ fn detached_descendant_means_no_claimed_release() {
 #[test]
 fn release_is_claimed_although_the_next_run_already_holds_the_lease() {
     let rig = Rig::new();
-    let mut first = rig.run(&["--lease-id", LEASE], "exec sleep 1");
+    let mut first = rig.run(&["--lease-id", LEASE], "exec sleep 60");
     rig.wait_status(LEASE, "running");
     let next = "keel-00000000000000a2";
     let mut second = rig.run(&["--lease-id", next], "exec sleep 60");
+    rig.wait_status(next, "requested");
+    signal(&first, libc::SIGTERM);
     first.wait().unwrap();
     let end = rig.only(LEASE)["receipt"]["end"].clone();
     assert_eq!(end["leftover_processes"], false);
@@ -363,14 +365,17 @@ fn unverified_remote_command_means_no_claimed_release() {
     assert_eq!(end["held_ms"], Value::Null);
 }
 
-/// The command ends at once on SIGTERM, a process of its group only after two seconds.
+/// The command ends at once on SIGTERM, a process of its group two seconds later.
 #[test]
 fn command_end_is_not_delayed_by_the_rest_of_its_group() {
     let rig = Rig::new();
-    let script = "(trap '' TERM; sleep 2) & exec sleep 60";
-    let mut run = rig.run(&["--lease-id", LEASE], script);
-    rig.wait_status(LEASE, "running");
-    std::thread::sleep(Duration::from_millis(300));
+    let ready = rig.tmp.path().join("ready");
+    let script = format!(
+        "(trap 'sleep 2; exit' TERM; : > '{}'; sleep 60 & wait) & exec sleep 60",
+        ready.display()
+    );
+    let mut run = rig.run(&["--lease-id", LEASE], &script);
+    wait_for("the trap", || ready.exists().then_some(()));
     signal(&run, libc::SIGTERM);
     run.wait().unwrap();
     let end = rig.only(LEASE)["receipt"]["end"].clone();
