@@ -12,7 +12,7 @@ use crate::config::{KeelConfig, Priority};
 use crate::memory::locked_file;
 use crate::queue::{ensure_subdir, is_valid_lease_id};
 use crate::scheduler::GpuMode;
-use crate::telemetry::{atomic_write_fast, proc_birth, proc_identity};
+use crate::telemetry::{atomic_write_fast, atomic_write_unflushed, proc_birth, proc_identity};
 use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
@@ -347,8 +347,12 @@ impl ReceiptWriter {
     fn write(&self) -> Result<(), String> {
         let mut raw = serde_json::to_vec_pretty(&self.receipt).map_err(|e| e.to_string())?;
         raw.push(b'\n');
-        // The first writes happen while the queue or the lease is held up.
-        atomic_write_fast(&self.path, &raw, 0o600)
+        // Never keep the lease waiting for the disk: steps a system crash undoes read as unknown.
+        let write = match self.receipt.state {
+            ReceiptState::Requested | ReceiptState::Closed => atomic_write_fast,
+            ReceiptState::Granted | ReceiptState::Running => atomic_write_unflushed,
+        };
+        write(&self.path, &raw, 0o600)
     }
 
     fn save(&self) {

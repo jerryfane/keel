@@ -2478,6 +2478,11 @@ pub(crate) fn atomic_write_fast(path: &Path, content: &[u8], mode: u32) -> Resul
     })
 }
 
+/// Like `atomic_write`, without any flush: safe against a crash of the process only.
+pub(crate) fn atomic_write_unflushed(path: &Path, content: &[u8], mode: u32) -> Result<(), String> {
+    atomic_write_with(path, content, mode, |_| Ok(()))
+}
+
 fn atomic_write_with(
     path: &Path,
     content: &[u8],

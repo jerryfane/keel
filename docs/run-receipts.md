@@ -102,7 +102,7 @@ tell the two apart, so both are `interrupted`.
   Nothing ever adds an end to it, also not `keel daemon`. Do not treat the last known time, the
   expiry or the time of reading as a release. If `observed.command` is `alive`, the command is still
   running and still holds the lease.
-- After a power loss the last steps can be missing or the file can be unreadable. An `unknown`
+- After a power loss or a system crash the last steps can be missing or the file can be unreadable. An `unknown`
   receipt without a grant is therefore not proof that nothing was granted.
 - Runs from before this feature have no receipt, and none is created for them.
 - A receipt that cannot be written never stops or changes a run. Keel prints a warning. No receipt
