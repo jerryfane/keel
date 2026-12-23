@@ -1,6 +1,43 @@
+use crate::macserve_view::{format_age_short, MacserveViewSnapshot};
 use crate::telemetry::{KeelState, NodeSnapshot};
 use crate::thermal::ThermalLevel;
 use std::collections::HashSet;
+
+fn format_ci_section(ci: &MacserveViewSnapshot, now_epoch: i64, wide: bool) -> String {
+    if !ci.is_ok() {
+        return format!("{}\n", ci.format_unknown_line());
+    }
+    let mut out = ci.format_queue_line();
+    if let Some(reason) = ci.pause_reason.as_deref() {
+        out.push_str(&format!(" | paused ({reason})"));
+    }
+    if ci.linux_slot_held {
+        out.push_str(" | linux slot held");
+    }
+    let blk = ci.format_image_block(now_epoch);
+    if wide && blk != "none" {
+        out.push_str(&format!(" | image block: {blk}"));
+    }
+    out.push('\n');
+    for job in ci.running.iter().take(if wide { 20 } else { 8 }) {
+        let pr = job.pr.map(|n| format!(" #{n}")).unwrap_or_default();
+        let kind_shard = match &job.shard {
+            Some(s) => format!("{}/{s}", job.kind),
+            None => job.kind.clone(),
+        };
+        let age = job
+            .age_secs
+            .map(format_age_short)
+            .unwrap_or_else(|| "—".into());
+        out.push_str(&format!(
+            "  ci run  {:<20} {:<24} {}\n",
+            format!("{}{}", job.repo, pr),
+            kind_shard,
+            age
+        ));
+    }
+    out
+}
 
 fn display_label(n: &NodeSnapshot) -> &str {
     n.short_name
@@ -166,6 +203,9 @@ pub fn format_status_compact(state: &KeelState) -> String {
             .map(|p| format!(" · cache {p:.0}%"))
             .unwrap_or_default();
         out.push_str(&format!("  svc {:<18} :{} {slots}{cache}\n", label, s.port));
+    }
+    if let Some(ci) = &state.macserve {
+        out.push_str(&format_ci_section(ci, state.timestamp_epoch, false));
     }
     let wi = &state.worth_it_24h;
     if !wi.by_node.is_empty() || wi.tokens_24h > 0 {
@@ -357,6 +397,10 @@ pub fn format_status_wide(state: &KeelState) -> String {
                 callers
             ));
         }
+    }
+    if let Some(ci) = &state.macserve {
+        out.push('\n');
+        out.push_str(&format_ci_section(ci, state.timestamp_epoch, true));
     }
     out
 }

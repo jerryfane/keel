@@ -127,11 +127,17 @@ pub struct JobRecord {
     pub updated_at: i64,
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// Queue-safe view of a job record (no command line, environment, or paths).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobSummary {
     pub id: String,
     pub state: JobState,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub attached: bool,
     pub owner: String,
     pub targets: Vec<String>,
     pub gpu_mode: GpuMode,
@@ -150,6 +156,7 @@ impl JobRecord {
         JobSummary {
             id: self.lease_id.clone(),
             state: self.state,
+            attached: false,
             owner: self.owner.clone(),
             targets: self.targets.clone(),
             gpu_mode: self.gpu_mode,

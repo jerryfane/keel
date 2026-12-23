@@ -4,6 +4,7 @@ pub mod gateway;
 mod job_key;
 pub mod jobs;
 mod lease_holders;
+pub mod macserve_view;
 mod memory;
 pub mod notify;
 pub mod queue;

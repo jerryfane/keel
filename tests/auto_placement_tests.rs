@@ -99,6 +99,7 @@ impl Rig {
             services: vec![],
             queue_total: 0,
             worth_it_24h: Default::default(),
+            macserve: None,
         };
         fs::create_dir_all(&self.cfg.state_dir).unwrap();
         fs::write(

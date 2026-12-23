@@ -1,6 +1,7 @@
 use clap::{Parser, Subcommand};
 use keel::config::{KeelConfig, ListenerConfig, Priority};
 use keel::gateway;
+use keel::macserve_view;
 use keel::queue::{self, EnqueueOptions, GpuMode, RunOptions};
 use keel::receipts;
 use keel::status;
@@ -253,7 +254,8 @@ async fn run_command(
     match cmd {
         Commands::Guest(command) => command.run(cfg).await.map(|_| 0),
         Commands::Status { json, wide, live } => {
-            let st = telemetry::load_or_collect(cfg, 30, live).await?;
+            let mut st = telemetry::load_or_collect(cfg, 30, live).await?;
+            st.macserve = macserve_view::load_for_config(cfg, chrono::Utc::now().timestamp());
             if json {
                 println!(
                     "{}",
@@ -455,6 +457,11 @@ async fn run_command(
                 println!("{}", out.map_err(|e| e.to_string())?);
             } else {
                 print!("{}", queue::format_queue_table(&recs));
+                if let Some(ci) =
+                    macserve_view::load_for_config(cfg, chrono::Utc::now().timestamp())
+                {
+                    println!("{}", ci.format_queue_line());
+                }
                 if let Some(done) = &done {
                     print!("\n{}", queue::format_job_history(done));
                 }

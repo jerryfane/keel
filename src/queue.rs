@@ -11,7 +11,9 @@ use crate::lease_holders::LeaseHolders;
 use crate::memory;
 pub use crate::notify::NotifyHook;
 use crate::notify::{self, NoticeContext};
-use crate::receipts::{EndReason, Ended, Ending, NewReceipt, ReceiptWriter, Release, Request};
+use crate::receipts::{
+    self, EndReason, Ended, Ending, NewReceipt, ReceiptWriter, Release, Request,
+};
 pub use crate::scheduler::{
     check_pause_window_fit, decide, decide_single_request, effective_priority, verify_ram_budget,
     Action, ActiveLease, ClusterSnapshot, DeferReason, FatalReason, FenceReason, GpuMode,
@@ -29,7 +31,7 @@ pub use crate::telemetry::{proc_birth, proc_identity};
 use crate::thermal::{active_hold, THERMAL_LATCH_MAX_AGE_SECS};
 use chrono::{TimeZone, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -4327,7 +4329,104 @@ pub fn format_queue_table(records: &[QueueViewEntry]) -> String {
     out
 }
 
-/// Recently finished durable jobs, newest first (records are kept for seven days).
+fn parse_receipt_epoch(s: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(s)
+        .ok()
+        .map(|dt| dt.with_timezone(&Utc).timestamp())
+}
+
+fn end_reason_label(reason: receipts::EndReason) -> &'static str {
+    match reason {
+        receipts::EndReason::QueueTimeout => "queue_timeout",
+        receipts::EndReason::InterruptedBeforeGrant => "interrupted_before_grant",
+        receipts::EndReason::QueueError => "queue_error",
+        receipts::EndReason::StartFailed => "start_failed",
+        receipts::EndReason::CommandExited => "command_exited",
+        receipts::EndReason::Interrupted => "interrupted",
+        receipts::EndReason::LeaseExpired => "lease_expired",
+        receipts::EndReason::Yielded => "yielded",
+        receipts::EndReason::PauseWindowClosed => "pause_window_closed",
+        receipts::EndReason::WaitError => "wait_error",
+    }
+}
+
+fn receipt_to_history_summary(view: receipts::ReceiptView) -> Option<JobSummary> {
+    if !matches!(
+        view.status,
+        receipts::RunStatus::Closed | receipts::RunStatus::Unknown
+    ) {
+        return None;
+    }
+    let r = view.receipt;
+    let submitted_at = parse_receipt_epoch(&r.requested_at).unwrap_or(0);
+    let started_at = r
+        .grant
+        .as_ref()
+        .and_then(|g| g.started_at.as_deref())
+        .and_then(parse_receipt_epoch);
+    let finished_at = r
+        .end
+        .as_ref()
+        .and_then(|e| parse_receipt_epoch(&e.closed_at));
+    let exit_code = r
+        .end
+        .as_ref()
+        .and_then(|e| e.command_exit_code.or(e.keel_exit_code));
+    let (state, detail) = match &r.end {
+        Some(end) => {
+            let st = match end.reason {
+                receipts::EndReason::CommandExited => {
+                    if exit_code == Some(0) {
+                        JobState::Completed
+                    } else {
+                        JobState::Failed
+                    }
+                }
+                receipts::EndReason::QueueTimeout | receipts::EndReason::LeaseExpired => {
+                    JobState::Expired
+                }
+                receipts::EndReason::Interrupted
+                | receipts::EndReason::InterruptedBeforeGrant
+                | receipts::EndReason::Yielded
+                | receipts::EndReason::PauseWindowClosed => JobState::Cancelled,
+                receipts::EndReason::QueueError
+                | receipts::EndReason::StartFailed
+                | receipts::EndReason::WaitError => JobState::Failed,
+            };
+            let det = end.detail.clone().or_else(|| {
+                (st != JobState::Completed).then(|| end_reason_label(end.reason).to_string())
+            });
+            (st, det)
+        }
+        None => (JobState::Failed, Some("unknown (supervisor gone)".into())),
+    };
+    let (targets, gpu_mode, ram_gb) = match &r.grant {
+        Some(g) => (g.targets.clone(), g.gpu_mode, g.ram_gb),
+        None => (
+            r.request.targets.clone(),
+            r.request.gpu_mode,
+            r.request.ram_gb,
+        ),
+    };
+    Some(JobSummary {
+        id: r.lease_id,
+        state,
+        attached: true,
+        owner: r.owner,
+        targets,
+        gpu_mode,
+        ram_gb,
+        priority: r.request.priority,
+        attempt: 1,
+        submitted_at,
+        started_at,
+        finished_at,
+        exit_code,
+        detail,
+    })
+}
+
+/// Recently finished durable jobs and attached runs, newest first (last seven days).
 pub fn list_job_history(cfg: &KeelConfig, limit: usize) -> Vec<JobSummary> {
     let mut done: Vec<JobSummary> = JobStore::at(cfg)
         .list()
@@ -4335,6 +4434,26 @@ pub fn list_job_history(cfg: &KeelConfig, limit: usize) -> Vec<JobSummary> {
         .filter(|job| job.record.state.is_terminal())
         .map(|job| job.record.summary())
         .collect();
+    let seen_ids: HashSet<String> = done.iter().map(|j| j.id.clone()).collect();
+    let since = Utc::now() - chrono::TimeDelta::days(7);
+    let receipt_limit = limit.saturating_mul(2).max(50);
+    if let Ok(report) = receipts::find(
+        cfg,
+        &receipts::Filter {
+            since: Some(since),
+            ..receipts::Filter::default()
+        },
+        receipt_limit,
+    ) {
+        for v in report.receipts {
+            if seen_ids.contains(&v.receipt.lease_id) {
+                continue;
+            }
+            if let Some(summary) = receipt_to_history_summary(v) {
+                done.push(summary);
+            }
+        }
+    }
     done.sort_by_key(|job| std::cmp::Reverse(job.finished_at.unwrap_or(job.submitted_at)));
     done.truncate(limit);
     done
@@ -4342,19 +4461,21 @@ pub fn list_job_history(cfg: &KeelConfig, limit: usize) -> Vec<JobSummary> {
 
 pub fn format_job_history(records: &[JobSummary]) -> String {
     if records.is_empty() {
-        return "No finished queued jobs in the last 7 days.\n".into();
+        return "No finished jobs in the last 7 days.\n".into();
     }
     let mut out = format!(
-        "{:<22} {:<10} {:<17} {:<5} {:<14} {}\n{}\n",
+        "{:<22} {:<9} {:<10} {:<17} {:<5} {:<14} {}\n{}\n",
         "LEASE ID",
+        "KIND",
         "RESULT",
         "FINISHED (UTC)",
         "EXIT",
         "OWNER",
         "REASON",
-        "-".repeat(87)
+        "-".repeat(97)
     );
     for r in records {
+        let kind = if r.attached { "attached" } else { "queued" };
         let finished = r
             .finished_at
             .and_then(|t| Utc.timestamp_opt(t, 0).single())
@@ -4365,8 +4486,9 @@ pub fn format_job_history(records: &[JobSummary]) -> String {
             .map(|c| c.to_string())
             .unwrap_or_else(|| "—".into());
         out.push_str(&format!(
-            "{:<22} {:<10} {:<17} {:<5} {:<14} {}\n",
+            "{:<22} {:<9} {:<10} {:<17} {:<5} {:<14} {}\n",
             r.id,
+            kind,
             r.state.as_str(),
             finished,
             exit,

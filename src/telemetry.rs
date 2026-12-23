@@ -3,6 +3,7 @@ use crate::config::{
     NodeConfig, NodeKind, ServiceConfig,
 };
 use crate::gateway::GatewayStats;
+use crate::macserve_view::MacserveViewSnapshot;
 use crate::scheduler::GpuMode;
 use crate::thermal::{self, ThermalLevel, ThermalStatus};
 use crate::{bytes_to_gb, kib_to_gb, mib_to_gb};
@@ -156,6 +157,8 @@ pub struct KeelState {
     pub services: Vec<ModelServiceSnapshot>,
     pub queue_total: usize,
     pub worth_it_24h: WorthItSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub macserve: Option<MacserveViewSnapshot>,
 }
 
 impl KeelState {
@@ -2713,6 +2716,7 @@ pub async fn collect_once(cfg: &KeelConfig, persist: bool) -> Result<KeelState, 
         services,
         queue_total: ticket_waiting,
         worth_it_24h: WorthItSummary::default(),
+        macserve: None,
     };
     if cfg
         .nodes

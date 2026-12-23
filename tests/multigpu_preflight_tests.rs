@@ -317,6 +317,7 @@ fn status_deduplicates_shared_host_ram_and_renders_vram_columns() {
         services: vec![],
         queue_total: 0,
         worth_it_24h: WorthItSummary::default(),
+        macserve: None,
     };
     let compact = format_status_compact(&state);
     let wide = format_status_wide(&state);
@@ -621,6 +622,7 @@ gpu_index = 1
         services: vec![],
         queue_total: 0,
         worth_it_24h: WorthItSummary::default(),
+        macserve: None,
     };
     fs::write(
         dir.path().join("state/state.json"),

@@ -899,6 +899,7 @@ fn pause_window_closing_race_and_early_close_mid_run() {
         services: vec![],
         queue_total: 0,
         worth_it_24h: WorthItSummary::default(),
+        macserve: None,
     };
     fs::create_dir_all(&cfg.state_dir).unwrap();
     fs::write(
@@ -1271,6 +1272,7 @@ fn telemetry_counter_reset_and_outage_adversary() {
         }],
         queue_total: 0,
         worth_it_24h: WorthItSummary::default(),
+        macserve: None,
     };
     let mut s1 = mk(now - 60, true, Some(10_000), Some(100_000), Some(50_000));
     record_and_score(&conn, &cfg, &mut s1).unwrap();
