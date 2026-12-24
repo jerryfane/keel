@@ -4,8 +4,8 @@ use crate::config::{
 };
 use crate::job_key::{self, KeyGuard};
 use crate::jobs::{
-    plan_recovery, waiter_liveness, waiter_looks_gone, JobRecord, JobState, JobStore, JobSummary,
-    Liveness, RecoveryAction, MAX_JOB_ATTEMPTS, RECORD_VERSION,
+    lock_shared_file, plan_recovery, waiter_liveness, waiter_looks_gone, JobRecord, JobState,
+    JobStore, JobSummary, Liveness, RecoveryAction, MAX_JOB_ATTEMPTS, RECORD_VERSION,
 };
 use crate::memory;
 pub use crate::notify::NotifyHook;
@@ -2860,15 +2860,16 @@ fn write_waiter_record(cfg: &KeelConfig, prep: &PreparedRun) -> Result<WaiterRec
     };
     let path = dir.join(format!("{}.json", prep.lease_id));
     let body = serde_json::to_vec(&rec).map_err(|e| format!("waiter json: {e}"))?;
+    let gid = resolve_lock_gid(lock_group);
     // A second explicit --lease-id must not overwrite a live waiter's
     // records (including RAM reservations on another GPU of the same host).
-    let _lock = memory::locked_file(&dir.join(".register.lock"), false, 0o664)
+    let _lock = lock_shared_file(&dir.join(".register.lock"), gid)
         .map_err(|e| format!("lock waiters: {e}"))?;
     if path.try_exists().map_err(|e| e.to_string())? {
         return Err(format!("lease {} already has a waiter", prep.lease_id));
     }
     atomic_write(&path, &body, 0o644)?;
-    safe_group_perms(&path, 0o644, resolve_lock_gid(lock_group));
+    safe_group_perms(&path, 0o644, gid);
     Ok(WaiterRecordGuard(path))
 }
 
@@ -4496,6 +4497,60 @@ mod tests {
         )
         .unwrap()
         .contains("deadline"));
+    }
+
+    #[test]
+    fn waiter_lock_is_shared_with_the_lock_group_and_usable_read_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Existing directory: a new file starts out in some group other than the lock group.
+        let dir = tmp.path().join("waiters");
+        fs::create_dir(&dir).unwrap();
+        let dir_gid = fs::metadata(&dir).unwrap().gid();
+        let mut gids = [0; 64];
+        let n = unsafe { libc::getgroups(64, gids.as_mut_ptr()) }.max(0) as usize;
+        let group = gids[..n].iter().filter(|g| **g != dir_gid).find_map(|&g| {
+            let entry = unsafe { libc::getgrgid(g) };
+            (!entry.is_null()).then(|| {
+                let name = unsafe { std::ffi::CStr::from_ptr((*entry).gr_name) };
+                (name.to_string_lossy().into_owned(), g)
+            })
+        });
+        let cfg = KeelConfig {
+            lock_dir: tmp.path().to_owned(),
+            lock_group: group.as_ref().map(|(name, _)| name.clone()),
+            ..Default::default()
+        };
+        let write = |id: &str| {
+            let opts = RunOptions {
+                targets: vec!["local".into()],
+                auto_place: false,
+                ram_gb: 0.0,
+                gpu_mode: GpuMode::None,
+                priority: Priority::P1,
+                max_secs: 1,
+                timeout_secs: 1,
+                yield_grace_secs: 1,
+                owner: "test".into(),
+                job_key: None,
+                lease_id: Some(id.into()),
+                notify: None,
+                remote: false,
+                interruptible: false,
+                no_preflight: true,
+                cmd: vec!["true".into()],
+            };
+            write_waiter_record(&cfg, &prepare_run(&cfg, &opts).unwrap())
+        };
+        let _first = write("keel-0000000000000001").unwrap();
+        let lock = dir.join(".register.lock");
+        if let Some((_, gid)) = group {
+            let meta = fs::metadata(&lock).unwrap();
+            assert_eq!((meta.gid(), meta.mode() & 0o777), (gid, 0o664));
+        }
+        // An account without write access must still take the lock and be protected by it.
+        fs::set_permissions(&lock, fs::Permissions::from_mode(0o444)).unwrap();
+        let _second = write("keel-0000000000000002").unwrap();
+        assert!(write("keel-0000000000000001").is_err());
     }
 
     #[test]

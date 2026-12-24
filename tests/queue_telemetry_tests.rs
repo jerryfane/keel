@@ -208,6 +208,39 @@ fn gang_registers_reject_duplicates_and_preserve_requested_ticket_order() {
 }
 
 #[test]
+fn pid_reused_by_another_account_does_not_keep_a_dead_owner_alive() {
+    let out = Command::new("/bin/ps")
+        .args(["-axo", "pid="])
+        .output()
+        .unwrap();
+    // Any process we may not signal; none exists when the tests run as root.
+    let Some(pid) = String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .filter_map(|p| p.parse::<u32>().ok())
+        .find(|&p| {
+            p > 1
+                && unsafe { libc::kill(p as i32, 0) } != 0
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        })
+    else {
+        return;
+    };
+    assert!(keel::telemetry::is_lease_pid_alive(pid, &proc_birth(pid)));
+    let rec = RemoteScopeRecord {
+        lease_id: "keel-0000000000000099".into(),
+        host: "host".into(),
+        unit: "keel-keel-0000000000000099.scope".into(),
+        targets: vec!["gpu-1".into()],
+        owner: "dead".into(),
+        local_pid: pid,
+        local_birth: "not this process".into(),
+        max_until: i64::MAX,
+        orphaned: false,
+    };
+    assert!(rec.needs_fence_or_reap());
+}
+
+#[test]
 fn duplicate_reservations_cannot_replace_the_original_or_hide_orphan_children() {
     let (_tmp, cfg) = temp_config();
     let id = "keel-0000000000000099";

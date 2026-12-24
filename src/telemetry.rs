@@ -326,8 +326,11 @@ pub fn is_lease_pid_alive(pid: u32, expected_birth: &str) -> bool {
     if pid <= 1 || pid > i32::MAX as u32 {
         return false;
     }
-    if unsafe { libc::kill(pid as i32, 0) } != 0 {
-        return std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+    // EPERM proves only that some process has this PID; its birth must still match.
+    if unsafe { libc::kill(pid as i32, 0) } != 0
+        && std::io::Error::last_os_error().raw_os_error() != Some(libc::EPERM)
+    {
+        return false;
     }
     // A failed ps probe is not proof of death. Keep the reservation until
     // the kernel reports ESRCH or we can prove that the PID was reused.
