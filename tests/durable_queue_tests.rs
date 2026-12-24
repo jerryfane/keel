@@ -515,6 +515,48 @@ fn missing_keel_binary_fails_the_job_with_a_notice_and_old_records_are_pruned() 
 }
 
 #[test]
+fn late_or_unreadable_durable_claim_never_falls_through_to_plain_run() {
+    let rig = Rig::new(false);
+    let id = "keel-00000000000000d1";
+    let now = chrono::Utc::now().timestamp();
+    let mut rec = unclaimable_record(&rig, id, env!("CARGO_BIN_EXE_keel"), now - 60);
+    rec.timeout_secs = 60;
+    rec.expires_at = Some(now);
+    let store = JobStore::open(&rig.cfg).unwrap();
+    store.create(&rec).unwrap();
+    let marker = rig.cfg.state_dir.join("late");
+    let run = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_keel"))
+            .arg("--config")
+            .arg(&rig.cfg_path)
+            .args([
+                "run",
+                "--node",
+                "gpu-1",
+                "--no-preflight",
+                "--lease-id",
+                id,
+                "--",
+                "/usr/bin/touch",
+            ])
+            .arg(&marker)
+            .output()
+            .unwrap()
+    };
+    assert_eq!(run().status.code(), Some(124));
+    assert_eq!(rig.record(id).state, JobState::Expired);
+    fs::write(
+        rig.cfg.lock_dir.join("jobs").join(format!("{id}.json")),
+        "{",
+    )
+    .unwrap();
+    let bad = run();
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("unreadable durable job"));
+    assert!(!marker.exists());
+}
+
+#[test]
 fn second_waiter_cannot_claim_a_job_that_is_already_running_or_finished() {
     let rig = Rig::new(false);
     let id = rig.enqueue(&["/usr/bin/true"], false, 0);

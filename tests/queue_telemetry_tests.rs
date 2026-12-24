@@ -188,6 +188,183 @@ fn base_enqueue_opts(targets: Vec<String>, owner: &str, cmd: Vec<String>) -> Enq
 }
 
 #[test]
+fn gang_registers_reject_duplicates_and_preserve_requested_ticket_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    let layout = |t| ensure_target_layout(tmp.path(), None, t).unwrap();
+    let spec = TicketSpec {
+        owner: "gang",
+        priority: Priority::P1,
+        ram_gb: 0.0,
+        gpu_mode: GpuMode::Exclusive,
+        interruptible: false,
+        lease_id: "keel-0000000000000011",
+        cmd: &[],
+        lock_group: None,
+        private_patterns: &[],
+    };
+    assert!(create_gang_tickets(&[layout("gpu-b"), layout("gpu-b")], &spec).is_err());
+    let tickets = create_gang_tickets(&[layout("gpu-b"), layout("gpu-a")], &spec).unwrap();
+    assert_eq!(tickets[0].meta.target, "gpu-b");
+    assert_eq!(tickets[1].meta.target, "gpu-a");
+    assert_eq!(tickets[0].meta.seq, tickets[1].meta.seq);
+}
+
+#[test]
+fn pid_reused_by_another_account_does_not_keep_a_dead_owner_alive() {
+    let out = Command::new("/bin/ps")
+        .args(["-axo", "pid="])
+        .output()
+        .unwrap();
+    // Any process we may not signal; none exists when the tests run as root.
+    let Some(pid) = String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .filter_map(|p| p.parse::<u32>().ok())
+        .find(|&p| {
+            p > 1
+                && unsafe { libc::kill(p as i32, 0) } != 0
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        })
+    else {
+        return;
+    };
+    assert!(keel::telemetry::is_lease_pid_alive(pid, &proc_birth(pid)));
+    let rec = RemoteScopeRecord {
+        lease_id: "keel-0000000000000099".into(),
+        host: "host".into(),
+        unit: "keel-keel-0000000000000099.scope".into(),
+        targets: vec!["gpu-1".into()],
+        owner: "dead".into(),
+        local_pid: pid,
+        local_birth: "not this process".into(),
+        max_until: i64::MAX,
+        orphaned: false,
+    };
+    assert!(rec.needs_fence_or_reap());
+}
+
+#[test]
+fn duplicate_reservations_cannot_replace_the_original_or_hide_orphan_children() {
+    let (_tmp, cfg) = temp_config();
+    let id = "keel-0000000000000099";
+    let reserve = |ram| {
+        reserve_ram_atomic(
+            &cfg,
+            "gpu-1",
+            id,
+            "original",
+            ram,
+            false,
+            Some((64.0, 60.0)),
+        )
+    };
+    for bad in [-1.0, f64::NAN, f64::INFINITY] {
+        assert!(reserve(bad).is_err());
+    }
+    let _guard = reserve(30.0).unwrap();
+    assert!(reserve(1.0).is_err());
+    let mut entries = read_live_lease_entries(&cfg.lock_dir, "gpu-1");
+    assert_eq!(entries[0].ram_gb, 30.0);
+    let pid = std::process::id();
+    assert!(keel::telemetry::is_lease_pid_alive(pid, ""));
+    assert!(!keel::telemetry::is_lease_pid_alive(
+        pid,
+        "not this process"
+    ));
+    entries[0].pid = u32::MAX;
+    entries[0].child_pid = Some(pid);
+    entries[0].child_birth = Some(proc_birth(pid));
+    let state = cfg.lock_dir.join("gpu-1/state");
+    fs::write(
+        state.join("ram-reservations.json"),
+        serde_json::to_vec(&entries).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        state.join("holder.json"),
+        r#"{"gpu_mode":"exclusive","owner":"stale"}"#,
+    )
+    .unwrap();
+    let (active, _) = read_lock_holders(&cfg.lock_dir, &["gpu-1".into()], &[]);
+    assert_eq!(active["gpu-1"].gpu_mode, GpuMode::None);
+    assert_eq!(active["gpu-1"].active_pids, [pid]);
+    assert_eq!(active["gpu-1"].ram_gb, 30.0);
+}
+
+#[test]
+fn mismatched_scope_cannot_release_another_unit_or_be_removed_by_failed_local_spawn() {
+    let (_tmp, cfg) = temp_config();
+    let id = "keel-0000000000000099";
+    let mut rec = RemoteScopeRecord {
+        lease_id: id.into(),
+        host: "gpu-1".into(),
+        unit: "keel-keel-0000000000000001.scope".into(),
+        targets: vec!["gpu-1".into()],
+        owner: "other".into(),
+        local_pid: std::process::id(),
+        local_birth: proc_birth(std::process::id()),
+        max_until: i64::MAX,
+        orphaned: false,
+    };
+    write_remote_scope_record(&cfg.lock_dir, None, &rec).unwrap();
+    assert!(unverified_remote_scope_for_target(&cfg, "gpu-1").is_err());
+    assert!(release_lease(&cfg, id).unwrap_err().contains("mismatched"));
+    rec.unit = format!("keel-{id}.scope");
+    rec.local_birth.clear();
+    write_remote_scope_record(&cfg.lock_dir, None, &rec).unwrap();
+    assert!(unverified_remote_scope_for_target(&cfg, "gpu-1").is_err());
+    assert!(!rec.needs_fence_or_reap());
+    rec.local_birth = proc_birth(rec.local_pid);
+    rec.max_until = Utc::now().timestamp();
+    write_remote_scope_record(&cfg.lock_dir, None, &rec).unwrap();
+    assert!(unverified_remote_scope_for_target(&cfg, "gpu-1")
+        .unwrap()
+        .is_some());
+    let mut opts = base_run_opts(
+        vec!["mac-local".into()],
+        "local",
+        vec!["/missing/keel-test-command".into()],
+    );
+    opts.lease_id = Some(id.into());
+    assert!(run_lease(&cfg, &opts)
+        .unwrap_err()
+        .contains("failed spawning"));
+    assert!(unverified_remote_scope_for_target(&cfg, "gpu-1")
+        .unwrap()
+        .is_some());
+}
+
+#[test]
+fn slow_start_notice_cannot_extend_a_hard_runtime_limit() {
+    let (tmp, cfg) = temp_config();
+    let marker = tmp.path().join("late");
+    let mut opts = base_run_opts(
+        vec!["gpu-1".into()],
+        "short",
+        vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "sleep 2; touch \"$1\"".into(),
+            "sh".into(),
+            marker.display().to_string(),
+        ],
+    );
+    opts.max_secs = 1;
+    opts.timeout_secs = u64::MAX;
+    opts.notify = Some("worker:a".into());
+    let hook = |_: &str, subject: &str, _: &str| {
+        if subject.contains("started") {
+            std::thread::sleep(Duration::from_millis(2200));
+        }
+        Ok(())
+    };
+    assert_eq!(
+        keel::queue::run_lease_with_notify_hook(&cfg, &opts, Some(&hook)).unwrap(),
+        EXIT_TIMEOUT
+    );
+    assert!(!marker.exists());
+}
+
+#[test]
 fn mixed_legacy_mode_gang_has_no_cycle() {
     let root = tempfile::tempdir().unwrap();
     let a = ensure_target_layout(root.path(), None, "gpu-2").unwrap();
@@ -612,6 +789,12 @@ fn mac_shared_lease_recognizes_setsid_child_and_blocks_unleased_process() {
         let (tmp, mut cfg) = temp_config();
         let hint = format!("keel_hint_{}", std::process::id());
         cfg.gpu_process_hints = vec![hint.clone()];
+        // The live host may already have resident Metal allocations. Measure
+        // their baseline rather than assuming this fixture owns a 32 GB Mac.
+        cfg.nodes[0].resident_baseline_gb =
+            probe_mac_hardware_inline(&cfg.nodes[0], &[], &cfg.gpu_process_hints, None, false)
+                .metal_alloc_gb
+                .unwrap_or_default();
         let helper = tmp.path().join(&hint);
         fs::write(&helper, "#!/bin/sh\n/bin/sleep \"$1\"\n").unwrap();
         use std::os::unix::fs::PermissionsExt;
@@ -679,7 +862,11 @@ fn mac_shared_lease_recognizes_setsid_child_and_blocks_unleased_process() {
             pre.is_err(),
             "unleased Mac process matching gpu_process_hints must trigger external/manual"
         );
-        assert!(pre.unwrap_err().contains("external/manual"));
+        let err = pre.unwrap_err();
+        assert!(
+            err.contains("external/manual") && err.contains(&format!("pid {}", rogue.id())),
+            "{err}"
+        );
     }
 }
 
@@ -908,18 +1095,9 @@ fn pause_window_closing_race_and_early_close_mid_run() {
     )
     .unwrap();
 
-    let cfg_c = cfg.clone();
-    let job = std::thread::spawn(move || {
-        let mut o = base_run_opts(
-            vec!["mac-local".into()],
-            "pause-job",
-            vec!["/bin/sleep".into(), "20".into()],
-        );
-        o.no_preflight = false;
-        run_lease(&cfg_c, &o).unwrap()
-    });
-
-    std::thread::sleep(Duration::from_millis(350));
+    let mut opts = base_run_opts(vec!["mac-local".into()], "pause-job", vec![]);
+    opts.no_preflight = false;
+    let (job, _) = held_job(&cfg, opts);
     let t0 = Instant::now();
     fs::write(
         &win_file,
@@ -1075,14 +1253,43 @@ fn security_remote_host_unit_validation_and_fail_closed() {
     assert!(is_valid_remote_unit("keel-keel-0123456789abcdef.scope"));
     assert!(is_valid_remote_unit("fleet-flt-0123456789abcdef.scope"));
 
-    let mut cfg_bad = cfg.clone();
-    cfg_bad.nodes[1].ssh_host = Some("nonexistent.invalid".into());
+    // Reject before starting SSH. Transport failure is exercised with
+    // captured exit status and output in queue's unit tests.
     assert!(stop_and_verify_remote_scope(
-        &cfg_bad,
+        &cfg,
         "nonexistent.invalid",
         "keel-keel-0123456789abcdef.scope"
     )
-    .is_err());
+    .unwrap_err()
+    .contains("allowlist"));
+}
+
+// Wait for a real start, then hold until released or stopped by Keel.
+// Scheduler latency is not proof of overlap or of mid-run cancellation.
+fn held_job(cfg: &KeelConfig, mut opts: RunOptions) -> (std::thread::JoinHandle<i32>, String) {
+    let dir = cfg.effective_lock_dir();
+    let started = dir.join("started");
+    let release = dir.join("release").display().to_string();
+    opts.cmd = vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        "touch \"$1\"; while [ ! -f \"$2\" ]; do sleep 0.05; done".into(),
+        "sh".into(),
+        started.display().to_string(),
+        release.clone(),
+    ];
+    opts.max_secs = 10;
+    let cfg = cfg.clone();
+    let job = std::thread::spawn(move || run_lease(&cfg, &opts).unwrap());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !started.exists() {
+        assert!(
+            !job.is_finished() && Instant::now() < deadline,
+            "holder failed to start"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    (job, release)
 }
 
 #[test]
@@ -1137,32 +1344,17 @@ fn atomic_ram_reservation_and_gpu_none_isolation() {
     }
     publish_memory(&cfg, 0);
 
-    let cfg_cpu = cfg.clone();
-    let t_cpu = std::thread::spawn(move || {
-        let mut o = base_run_opts(
-            vec!["mac-local".into()],
-            "cpu-job",
-            vec!["/bin/sleep".into(), "0.4".into()],
-        );
-        o.gpu_mode = GpuMode::None;
-        o.ram_gb = 10.0;
-        run_lease(&cfg_cpu, &o).unwrap()
-    });
-    std::thread::sleep(Duration::from_millis(80));
-    let t0 = Instant::now();
-    assert_eq!(
-        run_lease(
-            &cfg,
-            &base_run_opts(
-                vec!["mac-local".into()],
-                "gpu-job",
-                vec!["/usr/bin/true".into()]
-            )
-        )
-        .unwrap(),
-        0
+    let mut cpu = base_run_opts(vec!["mac-local".into()], "cpu-job", vec![]);
+    cpu.gpu_mode = GpuMode::None;
+    cpu.ram_gb = 10.0;
+    let (t_cpu, release) = held_job(&cfg, cpu);
+    let mut gpu = base_run_opts(
+        vec!["mac-local".into()],
+        "gpu-job",
+        vec!["/usr/bin/touch".into(), release],
     );
-    assert!(t0.elapsed() < Duration::from_millis(300));
+    gpu.timeout_secs = 3;
+    assert_eq!(run_lease(&cfg, &gpu).unwrap(), 0);
     assert_eq!(t_cpu.join().unwrap(), 0);
 }
 
@@ -1563,52 +1755,21 @@ fn remote_shared_leases_coexist_and_show_active_in_queue() {
     let (_tmp, cfg) = temp_config();
     ensure_target_layout(cfg.effective_lock_dir(), None, "gpu-1").unwrap();
 
-    let cfg_1 = cfg.clone();
-    let t1 = std::thread::spawn(move || {
-        let mut o = base_run_opts(
-            vec!["gpu-1".into()],
-            "remote-shared-1",
-            vec!["/bin/sleep".into(), "0.9".into()],
-        );
-        o.gpu_mode = GpuMode::Shared;
-        o.no_preflight = true;
-        run_lease(&cfg_1, &o).unwrap()
-    });
-
-    // Wait for job 1 to acquire and appear active in the unified queue.
-    let mut saw_active = false;
-    for _ in 0..40 {
-        if list_queue(&cfg)
-            .unwrap()
-            .iter()
-            .any(|e| e.owner == "remote-shared-1" && e.state == LeaseState::Active)
-        {
-            saw_active = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    assert!(
-        saw_active,
-        "running remote shared lease must show as Active in queue"
-    );
-
-    // Second --gpu shared job on the same remote node must start immediately and exit 0.
-    let t0 = Instant::now();
-    let mut o2 = base_run_opts(
+    let mut first = base_run_opts(vec!["gpu-1".into()], "remote-shared-1", vec![]);
+    first.gpu_mode = GpuMode::Shared;
+    let (t1, release) = held_job(&cfg, first);
+    assert!(list_queue(&cfg)
+        .unwrap()
+        .iter()
+        .any(|e| e.owner == "remote-shared-1" && e.state == LeaseState::Active));
+    let mut second = base_run_opts(
         vec!["gpu-1".into()],
         "remote-shared-2",
-        vec!["/usr/bin/true".into()],
+        vec!["/usr/bin/touch".into(), release],
     );
-    o2.gpu_mode = GpuMode::Shared;
-    o2.no_preflight = true;
-    o2.timeout_secs = 2;
-    assert_eq!(run_lease(&cfg, &o2).unwrap(), 0);
-    assert!(
-        t0.elapsed() < Duration::from_millis(500),
-        "second remote shared lease waited instead of running concurrently ({:?})",
-        t0.elapsed()
-    );
+    second.gpu_mode = GpuMode::Shared;
+    second.timeout_secs = 2;
+    assert_eq!(run_lease(&cfg, &second).unwrap(), 0);
     assert_eq!(t1.join().unwrap(), 0);
 }
 
@@ -1671,6 +1832,17 @@ fn forged_remote_scope_id_cannot_traverse_paths_or_bypass_fencing() {
 fn failed_ram_probe_fails_closed_even_when_ram_total_gb_configured() {
     assert_eq!(apply_ram_total_override(None, Some(128.0)), None);
     assert_eq!(apply_ram_total_override(None, None), None);
+    assert_eq!(
+        apply_ram_total_override(Some((32.0, 20.0)), Some(128.0)),
+        Some((32.0, 20.0))
+    );
+    assert_eq!(
+        parse_proc_meminfo("MemTotal: 100 kB\nMemAvailable: 0 kB\nMemFree: 30 kB")
+            .unwrap()
+            .2,
+        0.0
+    );
+    assert!(parse_proc_meminfo("MemTotal: 100 kB\nMemAvailable: 101 kB").is_none());
     assert_eq!(
         apply_ram_total_override(Some((256.0, 40.0)), Some(128.0)),
         Some((128.0, 40.0))

@@ -277,6 +277,16 @@ fn cross_user_vram_threshold_blocks_hidden_pids_and_respects_leases_and_override
     assert!(err.contains("GPU 1") && err.contains("52.4 GB"), "{err}");
     let remote_idle = "NVIDIA Card, 0, 38, 12.0, 1, 97887\n@@APPS@@\n";
     assert!(evaluate_remote_nvidia_preflight(&nc, remote_idle, &[], None, false).is_ok());
+    let unified = "Unified, 0, 38, 12.0, [N/A], [N/A]\n@@APPS@@\n";
+    assert!(evaluate_remote_nvidia_preflight(&nc, unified, &[], None, false).is_ok());
+    for partial in [
+        "",
+        "@@APPS@@",
+        "GPU, 0, 38, 12, 0, 100",
+        "GPU, 0, 38, 12, [N/A], 100\n@@APPS@@",
+    ] {
+        assert!(evaluate_remote_nvidia_preflight(&nc, partial, &[], None, false).is_err());
+    }
 }
 
 #[test]
@@ -682,6 +692,17 @@ gpu_index = 1
 
     // --- Scenario F: failed compute-apps query fails closed even if GPU telemetry succeeded ---
     fs::write(&mode_file, "apps_query_fails").unwrap();
+    // Exercise the collector's remote shell fragment locally: a failed
+    // process query must not look like a healthy GPU with zero apps.
+    let probe = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(linux_nvidia_remote_probe_cmd(Some("0")))
+        .env("PATH", format!("{}:/usr/bin:/bin", fake_bin.display()))
+        .output()
+        .unwrap();
+    let raw = String::from_utf8(probe.stdout).unwrap();
+    let (gpu, _) = raw.split_once("@@APPS@@").unwrap();
+    assert!(gpu.trim().is_empty());
     let run_apps_fail = Command::new(keel_bin)
         .env("PATH", &path_env)
         .args([

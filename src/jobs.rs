@@ -304,6 +304,39 @@ pub fn plan_recovery(
     }
 }
 
+/// Block on a lock file shared by every account in the lock group. An account that cannot write
+/// it (or is refused `O_CREAT` in a sticky directory) still locks it through a read-only open.
+pub(crate) fn lock_shared_file(path: &Path, gid: Option<u32>) -> Result<File, String> {
+    let existed = path.exists();
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW)
+        .mode(0o664)
+        .open(path)
+        .or_else(|_| {
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(path)
+        })
+        .map_err(|e| format!("open {}: {e}", path.display()))?;
+    if !existed {
+        safe_group_perms(path, 0o664, gid);
+    }
+    loop {
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            return Ok(file);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            return Err(format!("flock {}: {err}", path.display()));
+        }
+    }
+}
+
 /// On-disk store under `<lock_dir>/jobs/`: one `<lease_id>.json` per job, written atomically.
 /// Records hold full command lines, so each is readable only by the account that queued it.
 pub struct JobStore {
@@ -340,29 +373,7 @@ impl JobStore {
 
     /// Serialize read-modify-write cycles across processes; released when the file closes.
     fn lock(&self) -> Result<File, String> {
-        let path = self.dir.join(".store.lock");
-        let existed = path.exists();
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o664)
-            .open(&path)
-            .or_else(|_| OpenOptions::new().read(true).open(&path))
-            .map_err(|e| format!("open {}: {e}", path.display()))?;
-        if !existed {
-            safe_group_perms(&path, 0o664, self.gid);
-        }
-        loop {
-            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
-                return Ok(file);
-            }
-            let err = std::io::Error::last_os_error();
-            if err.kind() != std::io::ErrorKind::Interrupted {
-                return Err(format!("flock {}: {err}", path.display()));
-            }
-        }
+        lock_shared_file(&self.dir.join(".store.lock"), self.gid)
     }
 
     fn read(path: &Path) -> Option<StoredJob> {
@@ -524,6 +535,8 @@ impl JobStore {
         if !is_valid_lease_id(id) {
             return Err(format!("invalid lease id '{id}'"));
         }
+        // Serialize with the waiter's final queued -> running check.
+        let _guard = self.lock()?;
         atomic_write(&self.cancel_path(id), b"cancel\n", 0o600)
     }
 
