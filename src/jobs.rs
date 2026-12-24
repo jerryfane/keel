@@ -517,6 +517,8 @@ impl JobStore {
         if !is_valid_lease_id(id) {
             return Err(format!("invalid lease id '{id}'"));
         }
+        // Serialize with the waiter's final queued -> running check.
+        let _guard = self.lock()?;
         atomic_write(&self.cancel_path(id), b"cancel\n", 0o600)
     }
 

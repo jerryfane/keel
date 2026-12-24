@@ -231,8 +231,10 @@ output stay on the Linux host, off the controller's SSH connection.
 
 **Emergency memory guard:** unlike normal RAM admission, the guest watchdog
 checks once a second and attempts to remove the worker if `MemAvailable` falls
-below `floor_kb` or can't be read. Test isolation, cleanup and watchdog timing
-on your hardware before granting access to the guest socket.
+below 28% of `MemTotal` or the readings are invalid. Set `floor_kb` in the
+guest policy for an absolute floor instead. A brief recovery doesn't cancel
+a pending stop. Test isolation, cleanup and watchdog timing on your hardware
+before granting access to the guest socket.
 
 ## Security and development
 

@@ -323,18 +323,16 @@ pub fn proc_birth(pid: u32) -> String {
 /// visible, and treats `kill(pid, 0) == EPERM` as alive so Linux `hidepid=invisible` does not
 /// falsely discard another user's live lease entry.
 pub fn is_lease_pid_alive(pid: u32, expected_birth: &str) -> bool {
-    if pid <= 1 || expected_birth.is_empty() {
+    if pid <= 1 || pid > i32::MAX as u32 {
         return false;
     }
-    let cur = proc_birth(pid);
-    if !cur.is_empty() {
-        return cur == expected_birth;
-    }
     if unsafe { libc::kill(pid as i32, 0) } != 0 {
-        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-    } else {
-        false
+        return std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
     }
+    // A failed ps probe is not proof of death. Keep the reservation until
+    // the kernel reports ESRCH or we can prove that the PID was reused.
+    expected_birth.is_empty()
+        || proc_identity(pid).is_none_or(|(_, _, birth)| birth == expected_birth)
 }
 
 /// Tri-state flock probe: `Some(true)` locked, `Some(false)` free, `None` unreadable/unknown.
@@ -358,7 +356,21 @@ pub fn read_live_lease_entries(lock_root: &Path, target: &str) -> Vec<ActiveLeas
     serde_json::from_str::<Vec<ActiveLeaseEntry>>(&raw)
         .unwrap_or_default()
         .into_iter()
-        .filter(|e| is_lease_pid_alive(e.pid, &e.birth))
+        .filter_map(|mut e| {
+            if !is_lease_pid_alive(e.pid, &e.birth) {
+                // A setsid child may outlive its supervisor. Never attribute a
+                // recycled supervisor PID to the surviving lease.
+                let pid = e.child_pid?;
+                let birth = e.child_birth.take()?;
+                if !is_lease_pid_alive(pid, &birth) {
+                    return None;
+                }
+                e.pid = pid;
+                e.birth = birth;
+                e.child_pid = None;
+            }
+            Some(e)
+        })
         .collect()
 }
 
@@ -386,9 +398,18 @@ pub fn read_lock_holders(
             continue;
         }
 
-        let holder = fs::read_to_string(tdir.join("state/holder.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+        let holder = locked
+            .then(|| fs::read_to_string(tdir.join("state/holder.json")).ok())
+            .flatten()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .filter(|v| {
+                v.get("ticket")
+                    .and_then(|t| t.as_str())
+                    .is_some_and(|ticket| {
+                        crate::queue::is_valid_ticket_filename(ticket)
+                            && probe_file_flocked(&tdir.join("tickets").join(ticket)) == Some(true)
+                    })
+            });
         let mut active_pids = Vec::new();
         let mut push_pid = |p: u32| {
             if p > 1 && !active_pids.contains(&p) {
@@ -581,7 +602,7 @@ pub fn parse_mac_ioreg_metal(ioreg_out: &str) -> (Option<f64>, Option<f64>) {
 }
 
 pub fn parse_proc_meminfo(meminfo: &str) -> Option<(f64, f64, f64)> {
-    let (mut total, mut avail, mut free) = (0u64, 0u64, 0u64);
+    let (mut total, mut avail, mut free) = (0u64, None, 0u64);
     for line in meminfo.lines() {
         let mut p = line.split_whitespace();
         let (Some(k), Some(v)) = (p.next(), p.next().and_then(|s| s.parse::<u64>().ok())) else {
@@ -589,7 +610,7 @@ pub fn parse_proc_meminfo(meminfo: &str) -> Option<(f64, f64, f64)> {
         };
         match k {
             "MemTotal:" => total = v,
-            "MemAvailable:" => avail = v,
+            "MemAvailable:" => avail = Some(v),
             "MemFree:" => free = v,
             _ => {}
         }
@@ -597,8 +618,9 @@ pub fn parse_proc_meminfo(meminfo: &str) -> Option<(f64, f64, f64)> {
     if total == 0 {
         return None;
     }
-    if avail == 0 {
-        avail = free;
+    let avail = avail.unwrap_or(free);
+    if avail > total {
+        return None;
     }
     Some((
         kib_to_gb(total),
@@ -701,8 +723,20 @@ pub fn linux_nvidia_remote_probe_cmd(gpu_selector: Option<&str>) -> String {
         .map(|s| format!(" -i {s}"))
         .unwrap_or_default();
     format!(
-        r#"nvidia-smi{i_flag} --query-gpu=name,utilization.gpu,temperature.gpu,power.draw,memory.used,memory.total --format=csv,noheader,nounits 2>/dev/null || true; echo "@@APPS@@"; apps=$(nvidia-smi{i_flag} --query-compute-apps=pid,process_name,used_memory --format=csv,noheader,nounits 2>/dev/null || true); printf "%s\n" "$apps"; echo "@@CGROUPS@@"; for p in $(printf "%s\n" "$apps" | cut -d, -f1 | tr -dc "0-9\n"); do [ -n "$p" ] && {{ cg=$(tr "\n" " " < "/proc/$p/cgroup" 2>/dev/null || true); printf "%s %s\n" "$p" "$cg"; }}; done; echo "@@MEM@@"; head -n 6 /proc/meminfo"#
+        r#"gpu=$(nvidia-smi{i_flag} --query-gpu=name,utilization.gpu,temperature.gpu,power.draw,memory.used,memory.total --format=csv,noheader,nounits 2>/dev/null) && apps=$(nvidia-smi{i_flag} --query-compute-apps=pid,process_name,used_memory --format=csv,noheader,nounits 2>/dev/null) || {{ gpu=""; apps=""; }}; printf "%s\n@@APPS@@\n%s\n@@CGROUPS@@\n" "$gpu" "$apps"; for p in $(printf "%s\n" "$apps" | cut -d, -f1 | tr -dc "0-9\n"); do [ -n "$p" ] && {{ cg=$(tr "\n" " " < "/proc/$p/cgroup" 2>/dev/null || true); printf "%s %s\n" "$p" "$cg"; }}; done; echo "@@MEM@@"; head -n 6 /proc/meminfo"#
     )
+}
+
+/// An empty app list only proves idleness after both queries completed.
+pub(crate) fn complete_gpu_probe(csv: &str) -> bool {
+    !csv.trim().is_empty() && csv.lines().filter(|s| !s.trim().is_empty()).all(|row| {
+        let mut fields = row.split(',').map(str::trim).skip(4);
+        match (fields.next(), fields.next()) {
+            (Some("[N/A]"), Some("[N/A]")) | (Some("N/A"), Some("N/A")) => true,
+            (Some(used), Some(total)) => matches!((parse_nvidia_mib_field(used), parse_nvidia_mib_field(total)), (Some(u), Some(t)) if t > 0 && u <= t),
+            _ => false,
+        }
+    })
 }
 
 /// Strictly single-quote-free Linux NVIDIA remote preflight snippet (GPU VRAM + compute apps, optionally `-i`).
@@ -1362,10 +1396,8 @@ pub fn probe_mac_hardware_inline(
         node_cfg.resident_baseline_gb,
         any_service_running,
     );
-    let effective_total = node_cfg
-        .ram_total_gb
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .or(ram_total_gb);
+    let effective_total =
+        ram_total_gb.map(|total| total.min(node_cfg.ram_total_gb.unwrap_or(total)));
     let effective_avail = match (ram_available_gb, effective_total) {
         (Some(a), Some(t)) => Some(a.min(t)),
         (a, _) => a,
@@ -1423,7 +1455,7 @@ pub fn probe_linux_hardware_inline(
     let apps_args = nvidia_smi_apps_args(node_cfg);
     let gpu_out = run_checked("nvidia-smi", &gpu_args);
     let apps_out = run_checked("nvidia-smi", &apps_args);
-    let gpu_probe_ok = gpu_out.is_some();
+    let gpu_probe_ok = gpu_out.as_deref().is_some_and(complete_gpu_probe);
     let apps_probe_ok = apps_out.is_some();
     let gpu_csv = gpu_out.unwrap_or_default();
     let apps_csv = apps_out.unwrap_or_default();
@@ -1491,21 +1523,18 @@ pub fn probe_linux_hardware_inline(
     let adjusted_ram = apply_ram_total_override(probed_ram, node_cfg.ram_total_gb);
     let gpu_selector = node_cfg.gpu_selector();
     let apps_failed_on_nvidia = gpu_probe_ok && !apps_probe_ok;
-    let reachable = if gpu_selector.is_some() {
-        gpu_probe_ok
-            && apps_probe_ok
-            && (gpu.util_pct.is_some() || gpu.mem_used_mib.is_some() || gpu.mem_total_mib.is_some())
-    } else {
-        !apps_failed_on_nvidia && (mem.is_some() || gpu.util_pct.is_some())
-    };
-    let notes = if reachable {
+    let gpu_ready = gpu_probe_ok && apps_probe_ok;
+    let reachable = gpu_ready || (gpu_selector.is_none() && mem.is_some());
+    let ext_reason =
+        ext_reason.or_else(|| (!gpu_ready).then(|| "GPU preflight unavailable".into()));
+    let notes = if gpu_ready {
         vec![]
     } else if let Some(sel) = gpu_selector {
         vec![format!("nvidia-smi probe failed for GPU {sel}")]
     } else if apps_failed_on_nvidia {
         vec!["nvidia-smi compute-app probe failed".into()]
     } else {
-        vec!["local /proc/meminfo & nvidia-smi probe failed".into()]
+        vec!["local nvidia-smi probe failed".into()]
     };
     NodeSnapshot {
         name: node_cfg.name.clone(),
@@ -1545,7 +1574,8 @@ pub fn apply_ram_total_override(
     let (probed_total, probed_avail) = probed?;
     let total = cfg_total_gb
         .filter(|v| v.is_finite() && *v > 0.0)
-        .unwrap_or(probed_total);
+        .unwrap_or(probed_total)
+        .min(probed_total);
     Some((total, probed_avail.min(total)))
 }
 
@@ -2003,11 +2033,8 @@ async fn probe_ssh_entry_group(
         let mem = parse_proc_meminfo(mem_s);
         let gpu = parse_nvidia_gpu_csv_full(gpu_s);
         let gpu_selector = n.gpu_selector();
-        let reachable = if gpu_selector.is_some() {
-            gpu.util_pct.is_some() || gpu.mem_used_mib.is_some() || gpu.mem_total_mib.is_some()
-        } else {
-            mem.is_some() || gpu.util_pct.is_some()
-        };
+        let gpu_ready = body.contains("@@CGROUPS@@") && complete_gpu_probe(gpu_s);
+        let reachable = gpu_ready || (gpu_selector.is_none() && mem.is_some());
         let lease = leases.get(&n.lock_target);
         let win_open = n
             .pause_window_file
@@ -2025,7 +2052,8 @@ async fn probe_ssh_entry_group(
             gpu.mem_total_mib,
             lease,
             win_open,
-        );
+        )
+        .or_else(|| (!gpu_ready).then(|| "GPU preflight unavailable".into()));
         let hk = host_key_for(n);
         let host_group = (host_counts.get(&hk).copied().unwrap_or(0) > 1).then_some(hk);
         nodes_out.push(NodeSnapshot {
@@ -2628,7 +2656,9 @@ pub async fn collect_once(cfg: &KeelConfig, persist: bool) -> Result<KeelState, 
 pub fn load_fresh_state(cfg: &KeelConfig, max_age_secs: i64) -> Option<KeelState> {
     let st: KeelState =
         serde_json::from_str(&fs::read_to_string(cfg.state_json_path()).ok()?).ok()?;
-    ((Utc::now().timestamp() - st.timestamp_epoch).abs() <= max_age_secs).then_some(st)
+    (0..=max_age_secs)
+        .contains(&Utc::now().timestamp().saturating_sub(st.timestamp_epoch))
+        .then_some(st)
 }
 
 pub async fn load_or_collect(

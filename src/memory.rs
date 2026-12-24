@@ -125,7 +125,13 @@ impl Guard {
         if let Some(r) = reason {
             self.hold = Some(r);
             self.healthy_since = None;
-        } else if self.hold.is_some() {
+        } else if self.hold.is_some()
+            && self
+                .last_signal_ms
+                .is_none_or(|ms| sample.at.saturating_mul(1000) >= ms)
+        {
+            // A signal can arrive while a probe is in flight. That older sample
+            // cannot count towards recovery, even with zero cooldown.
             let since = *self.healthy_since.get_or_insert(sample.at);
             if sample.at.saturating_sub(since) as u64 >= cooldown {
                 self.hold = None;
@@ -196,6 +202,12 @@ pub(crate) fn host_nodes<'a>(
     node: &'a NodeConfig,
 ) -> impl Iterator<Item = &'a NodeConfig> {
     cfg.nodes.iter().filter(move |n| same_host(n, node))
+}
+
+pub(crate) fn host_floor(cfg: &KeelConfig, node: &NodeConfig, total: f64) -> f64 {
+    host_nodes(cfg, node)
+        .map(|sibling| sibling.memory_floor(total))
+        .fold(0.0, f64::max)
 }
 
 pub(crate) fn host_sample_path(cfg: &KeelConfig, first: &NodeConfig) -> PathBuf {
@@ -348,7 +360,7 @@ pub(crate) fn check_admission(
             // process isn't credited against a sample taken before it allocated that memory.
             sample =
                 local_sample(now(), node.effective_kind()).ok_or("live OS memory probe failed")?;
-            let floor = node.memory_floor(sample.total_gb);
+            let floor = host_floor(cfg, node, sample.total_gb);
             if let Some(hold) = guard.trigger(sample, floor) {
                 // The next 5 s sample might miss this observation entirely. Carry it across
                 // processes so even a brief warning requires a full healthy cooldown.
@@ -366,9 +378,7 @@ pub(crate) fn check_admission(
     }
     // The resident baseline is already reflected in live available RAM. Use it only as a
     // separate upper bound, not as another deduction from live RAM.
-    let floor = host_nodes(cfg, node)
-        .map(|sibling| sibling.memory_floor(total))
-        .fold(0.0, f64::max);
+    let floor = host_floor(cfg, node, total);
     let after = (available - pending - requested).min(total - baseline - declared - requested);
     if after < floor {
         return Err(format!(
@@ -901,9 +911,7 @@ pub(crate) async fn monitor(cfg: &KeelConfig, node: &NodeConfig) -> Result<(), S
         };
         let receipt = if let Some((s, scoped)) = next {
             guard.scoped_anon_gb = scoped;
-            let floor = host_nodes(cfg, node)
-                .map(|n| n.memory_floor(s.total_gb))
-                .fold(0.0, f64::max);
+            let floor = host_floor(cfg, node, s.total_gb);
             let cooldown = host_nodes(cfg, node)
                 .map(NodeConfig::memory_cooldown)
                 .max()
