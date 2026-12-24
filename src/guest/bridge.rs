@@ -91,6 +91,7 @@ impl Waiter {
                 timeout_secs: QUEUE_LIMIT as u64,
                 yield_grace_secs: 0,
                 owner: owner.into(),
+                tags: Default::default(),
                 job_key: None,
                 lease_id: None,
                 notify: None,

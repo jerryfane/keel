@@ -35,6 +35,7 @@ fn telemetry(cfg: &KeelConfig, age: i64) {
             services: vec![],
             queue_total: 0,
             worth_it_24h: Default::default(),
+            macserve: None,
         },
     )
     .unwrap();

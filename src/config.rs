@@ -485,6 +485,10 @@ pub struct NodeConfig {
     /// VRAM usage threshold in MiB above which an unleased Linux NVIDIA GPU is flagged as externally busy
     /// even when `--query-compute-apps` hides another user's PIDs. Defaults to 2000 MiB; set `0` to disable.
     pub external_gpu_mem_mb: Option<u64>,
+    /// macOS: with no lease, Metal allocation above `resident_baseline_gb` plus this many GB is
+    /// flagged as external GPU work. Default 40; raise it on hosts whose own CI (simulators)
+    /// allocates more than that, or shared leases are refused whenever CI is busy.
+    pub metal_alloc_slack_gb: Option<f64>,
     pub ram_total_gb: Option<f64>,
     pub ram_safety_margin_gb: f64,
     /// Portability default is 28% of detected RAM; a GB override takes precedence.
@@ -603,6 +607,8 @@ pub struct KeelConfig {
     pub job_env_keep: Vec<String>,
     /// Optional display name for the pause window on the web console.
     pub pause_window_label: Option<String>,
+    /// Optional path to a read-only `keel.macserve-view/1` JSON snapshot.
+    pub macserve_view_path: Option<PathBuf>,
     pub private_caller_patterns: Vec<String>,
     pub gpu_process_hints: Vec<String>,
     /// Optional default VRAM threshold (in MiB) propagated to nodes that do not set `external_gpu_mem_mb`.
@@ -685,6 +691,7 @@ impl Default for KeelConfig {
             notify_clear_env: default_notify_clear_env(),
             job_env_keep: default_job_env_keep(),
             pause_window_label: None,
+            macserve_view_path: None,
             private_caller_patterns: Vec::new(),
             gpu_process_hints: Vec::new(),
             external_gpu_mem_mb: None,

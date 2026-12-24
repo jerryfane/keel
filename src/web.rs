@@ -1,6 +1,7 @@
 use crate::config::{mask_caller_label, KeelConfig, Priority};
 use crate::console::{node_owner, render_console, ConsoleView};
 use crate::gateway::{LatencyPercentiles, PriorityCounts};
+use crate::macserve_view::{self, MacserveViewSnapshot};
 use crate::queue::{list_queue, GpuMode, QueueViewEntry};
 use crate::telemetry::{KeelState, NodeSnapshot, WorthItSummary};
 use chrono::Utc;
@@ -176,6 +177,8 @@ pub struct WebStateResponse {
     pub worth_it_24h: WorthItSummary,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disks: Vec<WebDiskEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub macserve: Option<MacserveViewSnapshot>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -411,6 +414,7 @@ pub fn sanitize_state_for_web(
         queue: sanitized_queue,
         worth_it_24h: state.worth_it_24h.clone(),
         disks,
+        macserve: state.macserve.clone(),
     }
 }
 
@@ -473,6 +477,9 @@ pub fn render_snapshot_html(cfg: &KeelConfig, state: &KeelState) -> String {
         &cfg.private_caller_patterns,
     );
     web_state.pause_window_label = pause_window_label(cfg, state);
+    if web_state.macserve.is_none() {
+        web_state.macserve = macserve_view::load_for_config(cfg, web_state.server_epoch);
+    }
     let history = query_history(&cfg.db_path(), 24).ok();
     render_console(&ConsoleView {
         state: &web_state,
@@ -592,12 +599,14 @@ fn load_web_state(cfg: &KeelConfig) -> WebStateResponse {
                 services: Vec::new(),
                 queue_total: 0,
                 worth_it_24h: WorthItSummary::default(),
+                macserve: None,
             }
         });
     let queue = list_queue(cfg).unwrap_or_default();
     let disks = load_optional_disks(&cfg.state_dir);
     let mut web_state = sanitize_state_for_web(&state, &queue, disks, &cfg.private_caller_patterns);
     web_state.pause_window_label = pause_window_label(cfg, &state);
+    web_state.macserve = macserve_view::load_for_config(cfg, web_state.server_epoch);
     web_state
 }
 

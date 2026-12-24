@@ -200,6 +200,7 @@ fn make_test_state(now: i64, caller_label: &str) -> KeelState {
                 samples_24h: 5760,
             }],
         },
+        macserve: None,
     }
 }
 

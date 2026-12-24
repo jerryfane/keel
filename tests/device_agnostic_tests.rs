@@ -241,6 +241,7 @@ default_priority = "p1"
         services: vec![],
         queue_total: 0,
         worth_it_24h: WorthItSummary::default(),
+        macserve: None,
     };
     let compact = format_status_compact(&state);
     let wide = format_status_wide(&state);

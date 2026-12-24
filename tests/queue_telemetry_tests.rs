@@ -5,7 +5,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
-use keel::config::{KeelConfig, NodeConfig, NodeKind, Priority, ServiceConfig};
+use keel::config::{KeelConfig, MetricKeyConfig, NodeConfig, NodeKind, Priority, ServiceConfig};
 use keel::queue::{
     check_pause_window_fit, create_gang_tickets, create_ticket, daemon_tick, enqueue_lease,
     enqueue_lease_with_hook, ensure_target_layout, format_queue_table, is_valid_remote_unit,
@@ -22,9 +22,10 @@ use keel::telemetry::{
     detect_mac_external_gpu_apps, detect_mac_external_gpu_apps_with_tree, format_status_card,
     open_keel_db, parse_mac_ioreg_metal, parse_mac_vm_stat, parse_nvidia_apps_csv,
     parse_nvidia_apps_csv_with_pids, parse_nvidia_gpu_csv, parse_proc_meminfo,
-    parse_prometheus_metrics, parse_ps_uid_lstart_comm, probe_mac_hardware_inline,
-    read_live_lease_entries, read_lock_holders, record_and_score, split_sections,
-    ActiveLeaseSummary, KeelState, ModelServiceSnapshot, NodeSnapshot, WorthItSummary,
+    parse_prometheus_metrics, parse_ps_uid_lstart_comm, parse_service_snapshot,
+    probe_mac_hardware_inline, read_live_lease_entries, read_lock_holders, record_and_score,
+    split_sections, ActiveLeaseSummary, KeelState, ModelServiceSnapshot, NodeSnapshot,
+    WorthItSummary,
 };
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
@@ -154,6 +155,7 @@ fn base_run_opts(targets: Vec<String>, owner: &str, cmd: Vec<String>) -> RunOpti
         timeout_secs: 15,
         yield_grace_secs: 3,
         owner: owner.into(),
+        tags: Default::default(),
         job_key: None,
         lease_id: None,
         notify: None,
@@ -438,6 +440,114 @@ fn unified_enqueue_waits_in_single_queue_runs_and_notifies_without_claim_expiry(
     assert!(msgs[0].1.contains("started") && msgs[0].1.contains(&lease_id));
     assert!(!msgs[0].2.contains("IGNORE PREVIOUS INSTRUCTIONS"));
     assert!(msgs[1].1.contains("finished") && msgs[1].2.contains("exit code 0"));
+}
+
+#[test]
+fn mac_shell_that_launched_keel_run_is_not_external_gpu_work() {
+    // The launching shell's argv carries the hint ("bench-worker-1" is just an argument), but it
+    // is only waiting on `keel run`; a real unleased bench-worker elsewhere still blocks.
+    let hints = vec!["bench-worker".to_string()];
+    let launcher = "\
+700 1 700 4096 sshd-session: jerry@notty\n\
+701 700 701 2048 zsh -c studio-job run --gpu shared -- ./sweep.sh bench-worker-1\n\
+702 701 701 10240 /Users/jerry/.local/keel/bin/keel run --node studio --gpu shared -- ./sweep.sh bench-worker-1\n";
+    let (apps, reason) = detect_mac_external_gpu_apps_with_tree(
+        launcher,
+        &[],
+        &hints,
+        None,
+        Some(5.0),
+        Some(1.0),
+        32.0,
+        false,
+    );
+    assert!(apps.is_empty(), "launcher shell flagged: {apps:?}");
+    assert!(reason.is_none(), "{reason:?}");
+
+    let with_rogue = format!("{launcher}900 1 900 1048576 /opt/bench/bench-worker --arm 3\n");
+    let (apps, reason) = detect_mac_external_gpu_apps_with_tree(
+        &with_rogue,
+        &[],
+        &hints,
+        None,
+        Some(5.0),
+        Some(1.0),
+        32.0,
+        false,
+    );
+    assert_eq!(apps.len(), 1);
+    assert_eq!(apps[0].pid, 900);
+    assert!(reason.is_some_and(|r| r.contains("pid 900")));
+
+    // A shell is never GPU work, even without the ppid column (no tree to excuse it by).
+    let (apps, _) = detect_mac_external_gpu_apps(
+        "701 701 2048 zsh -c studio-job run -- ./sweep.sh bench-worker-1\n",
+        &[],
+        &hints,
+        None,
+        Some(5.0),
+        Some(1.0),
+        32.0,
+        false,
+    );
+    assert!(apps.is_empty(), "shell flagged without a tree: {apps:?}");
+    // ...but the GPU binary itself still is.
+    let (apps, _) = detect_mac_external_gpu_apps(
+        "900 900 1048576 /opt/bench/bench-worker --arm 3\n",
+        &[],
+        &hints,
+        None,
+        Some(5.0),
+        Some(1.0),
+        32.0,
+        false,
+    );
+    assert_eq!(apps.len(), 1);
+}
+
+#[test]
+fn mac_orphaned_wrapper_shell_is_not_external_gpu_work() {
+    // 2026-12-21: a detached studio-exclusive wrapper (ppid 1, parent ssh gone) carried
+    // "bench-worker" in its argv while waiting for its window; preflight called it an
+    // external GPU process and froze the whole queue, including its own lease.
+    let hints: Vec<String> = ["omlx-server", "bench-worker", "benchd", "mlx_lm"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let ps = "\
+41334 1 41334 3072 /bin/bash /Users/jerry/.local/keel/bin/studio-exclusive --role mlxfast --max 30 --ram 40 -- env BIN=bench-worker-dc2678a8 BIN_B=bench-worker-iter26-dc26 bash /tmp/ws.sh\n\
+41400 1 41400 2048 -zsh -c nohup bash -c 'benchd --serve' &\n\
+41500 1 41500 2048 /usr/bin/env BIN=bench-worker-x ./run.sh\n\
+41600 1 41600 2048 nohup ./bench-worker-dc2678a8 --case 1\n";
+    let (apps, reason) = detect_mac_external_gpu_apps_with_tree(
+        ps,
+        &[],
+        &hints,
+        None,
+        Some(5.0),
+        Some(1.0),
+        32.0,
+        false,
+    );
+    assert!(apps.is_empty(), "launcher flagged: {apps:?}");
+    assert!(reason.is_none(), "{reason:?}");
+
+    // A real GPU process, binary or interpreter module, still blocks.
+    let ps = "\
+900 1 900 1048576 /tmp/bench-worker-dc2678a8 --case 1\n\
+901 1 901 1048576 /usr/bin/python3 -m mlx_lm.generate --model q\n";
+    let (apps, _) = detect_mac_external_gpu_apps_with_tree(
+        ps,
+        &[],
+        &hints,
+        None,
+        Some(5.0),
+        Some(1.0),
+        32.0,
+        false,
+    );
+    let pids: Vec<u32> = apps.iter().map(|a| a.pid).collect();
+    assert_eq!(pids, vec![900, 901]);
 }
 
 #[test]
@@ -789,6 +899,7 @@ fn pause_window_closing_race_and_early_close_mid_run() {
         services: vec![],
         queue_total: 0,
         worth_it_24h: WorthItSummary::default(),
+        macserve: None,
     };
     fs::create_dir_all(&cfg.state_dir).unwrap();
     fs::write(
@@ -1161,6 +1272,7 @@ fn telemetry_counter_reset_and_outage_adversary() {
         }],
         queue_total: 0,
         worth_it_24h: WorthItSummary::default(),
+        macserve: None,
     };
     let mut s1 = mk(now - 60, true, Some(10_000), Some(100_000), Some(50_000));
     record_and_score(&conn, &cfg, &mut s1).unwrap();
@@ -1243,6 +1355,41 @@ async fn model_agnostic_v1_models_autodiscovery_and_rendering() {
     assert_eq!(card.lines().count(), 6);
     assert!(!c.contains("GiB") && !w.contains("GiB") && !html.contains("GiB"));
     server.abort();
+}
+
+#[test]
+fn health_status_healthy_and_engine_pool_resident_memory() {
+    let svc = ServiceConfig {
+        name: "llm".into(),
+        node: "mac-workstation".into(),
+        ..ServiceConfig::default()
+    };
+    let keys = MetricKeyConfig::default();
+    let parse = |health: &str| parse_service_snapshot(&svc, &keys, Some(health), None, None, None);
+
+    let snap = parse(
+        r#"{"status":"healthy","engine_pool":{"model_count":4,"loaded_count":1,"current_model_memory":20435174024}}"#,
+    );
+    assert!(snap.healthy);
+    assert_eq!(snap.memory_active_gb, Some(20.44));
+
+    assert!(parse(r#"{"status":"ok"}"#).healthy);
+    assert!(!parse(r#"{"status":"starting"}"#).healthy);
+
+    let missing = parse(r#"{"status":"healthy","engine_pool":{"loaded_count":0}}"#);
+    assert!(missing.healthy);
+    assert_eq!(missing.memory_active_gb, None);
+    let not_a_number =
+        parse(r#"{"status":"healthy","engine_pool":{"current_model_memory":"20435174024"}}"#);
+    assert_eq!(not_a_number.memory_active_gb, None);
+    let negative = parse(r#"{"status":"healthy","engine_pool":{"current_model_memory":-1}}"#);
+    assert_eq!(negative.memory_active_gb, None);
+
+    // `memory.active` keeps precedence when a server reports both.
+    let both = parse(
+        r#"{"status":"ok","memory":{"active":1000000000},"engine_pool":{"current_model_memory":20435174024}}"#,
+    );
+    assert_eq!(both.memory_active_gb, Some(1.0));
 }
 
 /// Regression guard: zero hardcoded models, engines, personal cluster names, or personal paths in `src/*.rs`.

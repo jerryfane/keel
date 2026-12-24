@@ -3,6 +3,7 @@ use crate::config::{
     NodeConfig, NodeKind, ServiceConfig,
 };
 use crate::gateway::GatewayStats;
+use crate::macserve_view::MacserveViewSnapshot;
 use crate::scheduler::GpuMode;
 use crate::thermal::{self, ThermalLevel, ThermalStatus};
 use crate::{bytes_to_gb, kib_to_gb, mib_to_gb};
@@ -15,7 +16,7 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
@@ -156,6 +157,8 @@ pub struct KeelState {
     pub services: Vec<ModelServiceSnapshot>,
     pub queue_total: usize,
     pub worth_it_24h: WorthItSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub macserve: Option<MacserveViewSnapshot>,
 }
 
 impl KeelState {
@@ -984,6 +987,29 @@ pub fn collect_descendant_pids(roots: &[u32], pid_ppid_pgid: &[(u32, u32, u32)])
     leased
 }
 
+/// Every `keel run` process (including detached `enqueue` waiters) and its ancestors in a
+/// `(pid, ppid, pgid, rss_kib, args)` table. Their argv repeats the job command, but they only
+/// supervise or wait; the job's own processes are descendants and are still checked.
+fn keel_run_ancestor_pids(rows: &[(u32, u32, u32, u64, String)]) -> HashSet<u32> {
+    let parent: HashMap<u32, u32> = rows.iter().map(|r| (r.0, r.1)).collect();
+    let mut out = HashSet::new();
+    for (pid, _, _, _, args) in rows {
+        let mut toks = args.split_whitespace();
+        let is_keel = toks
+            .next()
+            .is_some_and(|exe| exe.rsplit('/').next() == Some("keel"));
+        if !is_keel || !toks.any(|t| t == "run") {
+            continue;
+        }
+        out.insert(*pid);
+        let mut p = parent.get(pid).copied().unwrap_or(0);
+        while p > 1 && out.insert(p) {
+            p = parent.get(&p).copied().unwrap_or(0);
+        }
+    }
+    out
+}
+
 /// Detect unleased Metal/GPU processes on macOS (`ps -axo pid=,pgid=,rss=,args=`).
 #[allow(clippy::too_many_arguments)]
 pub fn detect_mac_external_gpu_apps(
@@ -1005,6 +1031,7 @@ pub fn detect_mac_external_gpu_apps(
         gpu_util_pct,
         metal_alloc_gb,
         resident_baseline_gb,
+        DEFAULT_METAL_ALLOC_SLACK_GB,
         any_mac_service_running,
     )
 }
@@ -1030,8 +1057,49 @@ pub fn detect_mac_external_gpu_apps_with_tree(
         gpu_util_pct,
         metal_alloc_gb,
         resident_baseline_gb,
+        DEFAULT_METAL_ALLOC_SLACK_GB,
         any_mac_service_running,
     )
+}
+
+/// macOS: with no lease, Metal allocation above `resident_baseline_gb` plus this many GB is
+/// flagged as external GPU work (node override: `metal_alloc_slack_gb`).
+pub const DEFAULT_METAL_ALLOC_SLACK_GB: f64 = 40.0;
+
+/// Shells and process launchers, by executable basename: never GPU work themselves.
+const LAUNCHER_BASENAMES: &[&str] = &[
+    "bash",
+    "sh",
+    "zsh",
+    "dash",
+    "ksh",
+    "fish",
+    "tcsh",
+    "csh",
+    "env",
+    "nohup",
+    "ssh",
+    "sshd",
+    "sudo",
+    "timeout",
+    "gtimeout",
+    "caffeinate",
+    "script",
+    "screen",
+    "tmux",
+    "login",
+    "time",
+    "xargs",
+    "nice",
+    "taskpolicy",
+];
+
+fn is_launcher_process(args: &str) -> bool {
+    let exe = args.split_whitespace().next().unwrap_or("");
+    let base = exe.rsplit('/').next().unwrap_or(exe);
+    // Login shells show as `-zsh`.
+    let base = base.strip_prefix('-').unwrap_or(base);
+    LAUNCHER_BASENAMES.contains(&base)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1044,6 +1112,7 @@ fn detect_mac_external_gpu_apps_impl(
     gpu_util_pct: Option<f64>,
     metal_alloc_gb: Option<f64>,
     resident_baseline_gb: f64,
+    alloc_slack_gb: f64,
     any_mac_service_running: bool,
 ) -> (Vec<ComputeApp>, Option<String>) {
     let mut rows: Vec<(u32, u32, u32, u64, String)> = Vec::new();
@@ -1084,11 +1153,27 @@ fn detect_mac_external_gpu_apps_impl(
         .map(|&(pid, ppid, pgid, _, _)| (pid, ppid, pgid))
         .collect();
     let leased_pids = collect_descendant_pids(&roots, &tree);
+    // `keel run` and the shell that launched it are waiting on Keel, not using the GPU, even
+    // when a hint appears in their argv (e.g. `zsh -c "keel run ... -- ./bench.sh bench-worker-1"`).
+    let launchers = if has_ppid {
+        keel_run_ancestor_pids(&rows)
+    } else {
+        HashSet::new()
+    };
 
     let mut apps = Vec::new();
     let my_pid = std::process::id();
     for (pid, _, pgid, rss_kib, args) in rows {
-        if pid == my_pid || resident_patterns.iter().any(|p| args.contains(p)) {
+        if pid == my_pid
+            || launchers.contains(&pid)
+            || resident_patterns.iter().any(|p| args.contains(p))
+        {
+            continue;
+        }
+        // A shell or launcher only waits on its children: a hint in its argv
+        // (`bash -c "... bench-worker ..."`, a detached `studio-exclusive -- env BIN=bench-worker`
+        // whose parent died) is not GPU work. The GPU process it starts is matched by itself.
+        if is_launcher_process(&args) {
             continue;
         }
         let low = args.to_ascii_lowercase();
@@ -1145,7 +1230,7 @@ fn detect_mac_external_gpu_apps_impl(
             }
         }
         if let Some(alloc) = metal_alloc_gb
-            .filter(|&a| resident_baseline_gb > 0.0 && a > resident_baseline_gb + 40.0)
+            .filter(|&a| resident_baseline_gb > 0.0 && a > resident_baseline_gb + alloc_slack_gb)
         {
             return (apps, Some(format!("external/manual GPU memory {alloc:.1} GB above baseline {resident_baseline_gb:.0} GB")));
         }
@@ -1219,8 +1304,10 @@ pub fn parse_service_snapshot(
     };
 
     if let Some(v) = health_raw.and_then(|r| serde_json::from_str::<serde_json::Value>(r).ok()) {
-        snap.healthy = v.get("status").and_then(|x| x.as_str()) == Some("ok")
-            || v.get("ok").and_then(|x| x.as_bool()) == Some(true);
+        snap.healthy = matches!(
+            v.get("status").and_then(|x| x.as_str()),
+            Some("ok" | "healthy")
+        ) || v.get("ok").and_then(|x| x.as_bool()) == Some(true);
         snap.model_id = v
             .get("model")
             .and_then(|x| x.as_str())
@@ -1244,11 +1331,16 @@ pub fn parse_service_snapshot(
         snap.prompt_tokens_total = bounded_u64("prompt_tokens_total");
         snap.cached_tokens_total = bounded_u64("cached_tokens_total");
         snap.generation_tokens_total = bounded_u64("generation_tokens_total");
-        if let Some(mem) = v
-            .get("memory")
-            .and_then(|m| m.get("active"))
-            .and_then(|x| x.as_u64())
-            .filter(|&n| n > 0)
+        // Resident model memory in bytes: `memory.active`, or `engine_pool.current_model_memory`
+        // for servers that report the memory held by their loaded models that way.
+        let resident_bytes = |section: &str, key: &str| {
+            v.get(section)
+                .and_then(|m| m.get(key))
+                .and_then(|x| x.as_u64())
+                .filter(|&n| n > 0)
+        };
+        if let Some(mem) = resident_bytes("memory", "active")
+            .or_else(|| resident_bytes("engine_pool", "current_model_memory"))
         {
             snap.memory_active_gb = Some((bytes_to_gb(mem) * 100.0).round() / 100.0);
         }
@@ -1352,14 +1444,18 @@ pub fn probe_mac_hardware_inline(
     );
     let ps_out =
         run_stdout("/bin/ps", &["-axo", "pid=,ppid=,pgid=,rss=,args="]).unwrap_or_default();
-    let (apps, ext_reason) = detect_mac_external_gpu_apps_with_tree(
+    let (apps, ext_reason) = detect_mac_external_gpu_apps_impl(
         &ps_out,
+        true,
         resident_patterns,
         gpu_hints,
         lease,
         gpu_util,
         metal_alloc,
         node_cfg.resident_baseline_gb,
+        node_cfg
+            .metal_alloc_slack_gb
+            .unwrap_or(DEFAULT_METAL_ALLOC_SLACK_GB),
         any_service_running,
     );
     let effective_total = node_cfg
@@ -2360,6 +2456,37 @@ pub fn compute_worth_it_24h(conn: &Connection, now_ts: i64) -> Result<WorthItSum
 static ATOMIC_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 pub fn atomic_write(path: &Path, content: &[u8], mode: u32) -> Result<(), String> {
+    atomic_write_with(path, content, mode, File::sync_all)
+}
+
+/// Like `atomic_write`, without macOS's slow full drive flush: safe against a crash of the
+/// process or the system, but a power loss can undo the write.
+pub(crate) fn atomic_write_fast(path: &Path, content: &[u8], mode: u32) -> Result<(), String> {
+    atomic_write_with(path, content, mode, |f| {
+        if unsafe { libc::fsync(f.as_raw_fd()) } == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    })
+}
+
+/// Like `atomic_write`, without any flush: safe against a crash of the process only.
+pub(crate) fn atomic_write_unflushed(path: &Path, content: &[u8], mode: u32) -> Result<(), String> {
+    atomic_write_with(path, content, mode, |_| Ok(()))
+}
+
+/// The file name an interrupted atomic write was meant for, if `name` is its temporary file.
+pub(crate) fn atomic_write_target(name: &str) -> Option<&str> {
+    Some(name.strip_prefix('.')?.split_once(".tmp.")?.0)
+}
+
+fn atomic_write_with(
+    path: &Path,
+    content: &[u8],
+    mode: u32,
+    sync: fn(&File) -> std::io::Result<()>,
+) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
     }
@@ -2380,7 +2507,7 @@ pub fn atomic_write(path: &Path, content: &[u8], mode: u32) -> Result<(), String
         .mode(mode)
         .open(&tmp)
         .map_err(|e| format!("create tmp {}: {e}", tmp.display()))?;
-    if let Err(e) = f.write_all(content).and_then(|_| f.sync_all()) {
+    if let Err(e) = f.write_all(content).and_then(|_| sync(&f)) {
         let _ = fs::remove_file(&tmp);
         return Err(format!("write tmp {}: {e}", tmp.display()));
     }
@@ -2589,6 +2716,7 @@ pub async fn collect_once(cfg: &KeelConfig, persist: bool) -> Result<KeelState, 
         services,
         queue_total: ticket_waiting,
         worth_it_24h: WorthItSummary::default(),
+        macserve: None,
     };
     if cfg
         .nodes
@@ -2693,5 +2821,48 @@ pub async fn run_collector(cfg: &KeelConfig, interval_secs: u64, once: bool) -> 
             _ = tokio::signal::ctrl_c() => return Ok(()),
             _ = sigterm.recv() => return Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod metal_alloc_slack_tests {
+    use super::*;
+
+    // 2026-12-21: macserve CI simulators alone held ~82 GB of Metal allocation on the Studio,
+    // above the fixed baseline + 40 GB, so shared leases were refused whenever CI was busy.
+    #[test]
+    fn node_slack_raises_the_metal_alloc_ceiling() {
+        let flag = |slack: f64| {
+            detect_mac_external_gpu_apps_impl(
+                "",
+                true,
+                &[],
+                &[],
+                None,
+                Some(5.0),
+                Some(81.7),
+                24.0,
+                slack,
+                true,
+            )
+            .1
+        };
+        assert!(flag(DEFAULT_METAL_ALLOC_SLACK_GB).is_some_and(|r| r.contains("81.7 GB")));
+        assert!(flag(110.0).is_none());
+        // Far above the raised ceiling still blocks.
+        let r = detect_mac_external_gpu_apps_impl(
+            "",
+            true,
+            &[],
+            &[],
+            None,
+            Some(5.0),
+            Some(150.0),
+            24.0,
+            110.0,
+            true,
+        )
+        .1;
+        assert!(r.is_some());
     }
 }

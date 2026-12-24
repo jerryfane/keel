@@ -79,6 +79,7 @@ fn state(now: i64, top: Option<f64>, top_reachable: bool, mid: Option<f64>) -> K
         services: vec![],
         queue_total: 0,
         worth_it_24h: WorthItSummary::default(),
+        macserve: None,
     }
 }
 

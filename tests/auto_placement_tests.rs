@@ -99,6 +99,7 @@ impl Rig {
             services: vec![],
             queue_total: 0,
             worth_it_24h: Default::default(),
+            macserve: None,
         };
         fs::create_dir_all(&self.cfg.state_dir).unwrap();
         fs::write(
@@ -151,6 +152,7 @@ impl Rig {
             timeout_secs,
             yield_grace_secs: 1,
             owner: "tester".into(),
+            tags: Default::default(),
             job_key: None,
             lease_id: None,
             notify: None,

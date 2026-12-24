@@ -1,7 +1,9 @@
 use clap::{Parser, Subcommand};
 use keel::config::{KeelConfig, ListenerConfig, Priority};
 use keel::gateway;
+use keel::macserve_view;
 use keel::queue::{self, EnqueueOptions, GpuMode, RunOptions};
+use keel::receipts;
 use keel::status;
 use keel::telemetry;
 use keel::web;
@@ -111,6 +113,9 @@ enum Commands {
         /// Refuse a duplicate queued or running job with this key (per account)
         #[arg(long)]
         job_key: Option<String>,
+        /// Label stored in the run's receipt, such as campaign=x (repeatable; see `keel receipt`)
+        #[arg(long = "tag", value_name = "NAME=VALUE")]
+        tags: Vec<String>,
         /// Optional explicit lease ID (used internally by detached `enqueue` waiters)
         #[arg(long)]
         lease_id: Option<String>,
@@ -174,6 +179,28 @@ enum Commands {
     Release { lease_id: String },
     /// Explain why a lease is waiting or its current state
     Why { lease_id: String },
+    /// Print receipts of attached `keel run` leases as JSON, newest first (read-only)
+    Receipt {
+        /// Only the runs of this lease
+        lease_id: Option<String>,
+        /// Only runs started with this --job-key
+        #[arg(long)]
+        job_key: Option<String>,
+        /// Only runs with this label; repeat to require several
+        #[arg(long = "tag", value_name = "NAME=VALUE")]
+        tags: Vec<String>,
+        /// Only runs of this owner
+        #[arg(long)]
+        owner: Option<String>,
+        /// Only runs requested at or after this time (RFC 3339, e.g. 2026-01-31T18:00:00Z)
+        #[arg(long)]
+        since: Option<chrono::DateTime<chrono::Utc>>,
+        /// Only runs requested before this time
+        #[arg(long)]
+        until: Option<chrono::DateTime<chrono::Utc>>,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
     /// Run the daemon: reap orphaned remote scopes, restart lost queue waiters, redeliver notices
     Daemon {
         #[arg(long, default_value_t = 5)]
@@ -227,7 +254,8 @@ async fn run_command(
     match cmd {
         Commands::Guest(command) => command.run(cfg).await.map(|_| 0),
         Commands::Status { json, wide, live } => {
-            let st = telemetry::load_or_collect(cfg, 30, live).await?;
+            let mut st = telemetry::load_or_collect(cfg, 30, live).await?;
+            st.macserve = macserve_view::load_for_config(cfg, chrono::Utc::now().timestamp());
             if json {
                 println!(
                     "{}",
@@ -325,6 +353,7 @@ async fn run_command(
             timeout,
             yield_grace,
             owner,
+            tags,
             job_key,
             lease_id,
             notify,
@@ -351,6 +380,7 @@ async fn run_command(
                     max_secs: queue::parse_duration_secs(&max)?,
                     timeout_secs: queue::parse_duration_secs(&timeout)?,
                     yield_grace_secs: queue::parse_duration_secs(&yield_grace)?,
+                    tags: receipts::parse_tags(&tags)?,
                     owner: owner.unwrap_or_else(|| {
                         std::env::var("USER").unwrap_or_else(|_| "agent".into())
                     }),
@@ -427,6 +457,11 @@ async fn run_command(
                 println!("{}", out.map_err(|e| e.to_string())?);
             } else {
                 print!("{}", queue::format_queue_table(&recs));
+                if let Some(ci) =
+                    macserve_view::load_for_config(cfg, chrono::Utc::now().timestamp())
+                {
+                    println!("{}", ci.format_queue_line());
+                }
                 if let Some(done) = &done {
                     print!("\n{}", queue::format_job_history(done));
                 }
@@ -440,6 +475,33 @@ async fn run_command(
         Commands::Why { lease_id } => {
             println!("{}", queue::explain_lease(cfg, &lease_id)?);
             Ok(0)
+        }
+        Commands::Receipt {
+            lease_id,
+            job_key,
+            tags,
+            owner,
+            since,
+            until,
+            limit,
+        } => {
+            let report = receipts::find(
+                cfg,
+                &receipts::Filter {
+                    lease_id,
+                    job_key,
+                    tags: receipts::parse_tags(&tags)?,
+                    owner,
+                    since,
+                    until,
+                },
+                limit,
+            )?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+            );
+            Ok(i32::from(report.receipts.is_empty()))
         }
         Commands::Daemon { interval, once } => {
             queue::run_daemon(cfg, interval, once).await?;

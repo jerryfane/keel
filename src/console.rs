@@ -1,6 +1,7 @@
 //! Server-rendered Fleet Console: one self-contained HTML page (inline CSS and SVG, no external
 //! assets). All telemetry text is HTML-escaped here, and every size is a decimal unit.
 
+use crate::macserve_view::{format_age_short, CiJobView, MacserveViewSnapshot};
 use crate::web::{
     NodeHistorySeries, WebDiskEntry, WebHistoryResponse, WebNode, WebQueueEntry, WebService,
     WebStateResponse,
@@ -700,6 +701,123 @@ fn render_queue_row(out: &mut String, entry: &WebQueueEntry, now: i64, live: boo
     out.push_str("</div></div>");
 }
 
+fn render_ci_job_row(out: &mut String, state_tag: &str, job: &CiJobView) {
+    out.push_str(r#"<div class="q-row"><div class="q-left">"#);
+    w!(out, r#"<span class="tag">{}</span>"#, esc(state_tag));
+    w!(out, r#"<strong>{}</strong>"#, esc(&job.repo));
+    if let Some(pr) = job.pr {
+        w!(out, r#"<span class="muted num">#{pr}</span>"#);
+    }
+    w!(out, r#"<span class="muted">{}</span>"#, esc(&job.kind));
+    if let Some(shard) = job.shard.as_deref() {
+        w!(out, r#"<span class="tag">{}</span>"#, esc(shard));
+    }
+    out.push_str(r#"</div><div class="q-right num">"#);
+    if let Some(age) = job.age_secs {
+        w!(out, "<span>{}</span>", format_age_short(age));
+    }
+    out.push_str("</div></div>");
+}
+
+fn render_macserve_section(out: &mut String, ci: &MacserveViewSnapshot, now: i64) {
+    const MAX_WAITING_ROWS: usize = 25;
+    let right_summary = if !ci.is_ok() {
+        "unknown".to_string()
+    } else {
+        let mut s = format!("{} running · {} waiting", ci.running_count, ci.queued_count);
+        if ci.queued_count > 0 {
+            if let Some(w) = ci.oldest_wait_s {
+                s.push_str(&format!(" · oldest {}", format_age_short(w as i64)));
+            }
+        }
+        s
+    };
+    section_head(out, "CI on this Mac", &right_summary);
+    out.push_str(r#"<section class="card q-list" aria-label="CI on this Mac">"#);
+
+    if !ci.is_ok() {
+        let msg = ci.format_unknown_line();
+        w!(
+            out,
+            r#"<div class="muted empty"><i class="dot dot-amber"></i>{}</div>"#,
+            esc(&msg)
+        );
+        out.push_str("</section>");
+        return;
+    }
+
+    let status_dot = if ci.paused {
+        "dot-amber"
+    } else if ci.running_count > 0 {
+        "dot-green"
+    } else {
+        ""
+    };
+    let status_label = if let Some(reason) = ci.pause_reason.as_deref() {
+        format!("paused ({reason})")
+    } else if ci.running_count > 0 {
+        format!("{} running", ci.running_count)
+    } else {
+        "0 running".to_string()
+    };
+    let wait_label = if ci.queued_count > 0 {
+        match ci.oldest_wait_s {
+            Some(w) => format!(
+                "{} waiting (oldest {})",
+                ci.queued_count,
+                format_age_short(w as i64)
+            ),
+            None => format!("{} waiting", ci.queued_count),
+        }
+    } else {
+        "0 waiting".to_string()
+    };
+    let img_block = ci.format_image_block(now);
+    let excl_win = ci.format_exclusive_window(now);
+    let linux_slot = if ci.linux_slot_held { "held" } else { "open" };
+
+    out.push_str(r#"<div class="stats">"#);
+    w!(
+        out,
+        r#"<div><div class="tile-lbl">CI queue</div><div class="stat-val"><i class="dot {status_dot}"></i> {} · {}</div></div>"#,
+        esc(&status_label),
+        esc(&wait_label)
+    );
+    w!(
+        out,
+        r#"<div><div class="tile-lbl">Next image block</div><div class="stat-val num">{}</div></div>"#,
+        esc(&img_block)
+    );
+    w!(
+        out,
+        r#"<div><div class="tile-lbl">Exclusive window</div><div class="stat-val num">{} · Linux slot {}</div></div>"#,
+        esc(&excl_win),
+        esc(linux_slot)
+    );
+    out.push_str("</div>");
+
+    if ci.running.is_empty() && ci.queued.is_empty() {
+        out.push_str(
+            r#"<div class="muted empty"><i class="dot dot-green"></i>0 running, 0 waiting</div>"#,
+        );
+    } else {
+        for job in &ci.running {
+            render_ci_job_row(out, "running", job);
+        }
+        for job in ci.queued.iter().take(MAX_WAITING_ROWS) {
+            render_ci_job_row(out, "waiting", job);
+        }
+        if ci.queued.len() > MAX_WAITING_ROWS {
+            let extra = ci.queued.len() - MAX_WAITING_ROWS;
+            w!(
+                out,
+                r#"<div class="muted" style="font-size:12px;padding:4px 2px">+ {extra} more waiting</div>"#
+            );
+        }
+    }
+    out.push_str("</section>");
+}
+
 fn render_disk(out: &mut String, disk: &WebDiskEntry) {
     let used_pct = if disk.total_gb > 0.0 {
         disk.used_gb / disk.total_gb * 100.0
@@ -1014,6 +1132,11 @@ pub fn render_console(view: &ConsoleView<'_>) -> String {
     }
     out.push_str(&rows);
     out.push_str("</section>");
+
+    // CI on this Mac (read-only macserve view, when configured).
+    if let Some(ci) = &st.macserve {
+        render_macserve_section(&mut out, ci, now);
+    }
 
     // Services.
     if !st.services.is_empty() {
@@ -1419,6 +1542,7 @@ mod tests {
                 total_gb: 4000.0,
                 free_gb: 2579.5,
             }],
+            macserve: None,
         }
     }
 

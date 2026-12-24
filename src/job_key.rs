@@ -18,6 +18,7 @@ struct Claim {
 }
 
 pub(crate) struct KeyGuard {
+    hash: String,
     file: File,
     path: PathBuf,
     claim: Claim,
@@ -81,6 +82,7 @@ impl KeyGuard {
                         return Err(BUSY.into());
                     }
                     return Ok(Self {
+                        hash: hash.into(),
                         file,
                         path,
                         claim: prev,
@@ -117,6 +119,7 @@ impl KeyGuard {
             Err(e) => return Err(format!("cannot read prior job-key claim: {e}")),
         }
         let guard = Self {
+            hash: hash.into(),
             file,
             path,
             claim: Claim {
@@ -127,6 +130,11 @@ impl KeyGuard {
         };
         guard.save()?;
         Ok(guard)
+    }
+
+    /// SHA-256 of the job key.
+    pub(crate) fn key_hash(&self) -> String {
+        self.hash.clone()
     }
 
     pub(crate) fn fd(&self) -> RawFd {
