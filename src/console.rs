@@ -1,12 +1,14 @@
 //! Server-rendered Fleet Console: one self-contained HTML page (inline CSS and SVG, no external
 //! assets). All telemetry text is HTML-escaped here, and every size is a decimal unit.
 
+use crate::batch_view::{BatchHostState, BatchHostView, BatchView};
 use crate::macserve_view::{format_age_short, CiJobView, MacserveViewSnapshot};
+use crate::receipts::WeekSummary;
 use crate::web::{
     NodeHistorySeries, WebDiskEntry, WebHistoryResponse, WebNode, WebQueueEntry, WebService,
     WebStateResponse,
 };
-use chrono::{TimeZone, Utc};
+use chrono::{DateTime, TimeZone, Utc};
 use std::fmt::Write as _;
 
 /// A snapshot older than this is shown as stale.
@@ -818,6 +820,113 @@ fn render_macserve_section(out: &mut String, ci: &MacserveViewSnapshot, now: i64
     out.push_str("</section>");
 }
 
+/// `2.5 of 12 CPUs`; a part that was not sent reads as unknown, never as 0.
+fn used_of(used: Option<f64>, total: Option<f64>, unit: &str) -> String {
+    let short = |v: f64| {
+        let rounded = (v * 10.0).round() / 10.0;
+        format!("{rounded}")
+    };
+    match (used, total) {
+        (Some(used), Some(total)) => format!("{} of {} {unit}", short(used), short(total)),
+        (None, Some(total)) => format!("{} {unit}, use unknown", short(total)),
+        (Some(used), None) => format!("{} {unit} used", short(used)),
+        (None, None) => format!("{unit} unknown"),
+    }
+}
+
+fn render_batch_host(out: &mut String, host: &BatchHostView) {
+    let (dot, state) = match host.state {
+        BatchHostState::Open => ("dot-green", "open"),
+        BatchHostState::Closed => ("dot-amber", "closed for new jobs"),
+        BatchHostState::Unknown => ("dot-amber", "unknown"),
+    };
+    w!(
+        out,
+        r#"<div class="q-row"><div class="q-left"><strong>{}</strong><span class="muted"><i class="dot {dot}"></i> {state}</span></div><div class="q-right num">"#,
+        esc(&host.name)
+    );
+    if host.state == BatchHostState::Unknown {
+        let seen = host.age_secs.map_or_else(
+            || "never".into(),
+            |age| format!("{} ago", format_age_short(age)),
+        );
+        w!(out, r#"<span class="muted">last seen {seen}</span>"#);
+    } else {
+        w!(
+            out,
+            "<span>{} · {}</span>",
+            used_of(host.cpus_used, host.cpus_total, "CPUs"),
+            used_of(host.mem_used_gb, host.mem_total_gb, "GB")
+        );
+        let mut jobs = host
+            .jobs_running
+            .map_or_else(|| "jobs unknown".into(), |n| format!("{n} running"));
+        // Not every scheduler records waiting jobs; then the page says nothing about them.
+        if let Some(n) = host.jobs_waiting {
+            jobs.push_str(&format!(" · {n} waiting"));
+        }
+        w!(out, r#"<span class="muted">{jobs}</span>"#);
+    }
+    out.push_str("</div></div>");
+}
+
+fn render_batch_section(out: &mut String, batch: &BatchView) {
+    section_head(out, "Batch servers", "managed by fleetup's router");
+    out.push_str(r#"<section class="card q-list" aria-label="Batch servers">"#);
+    if batch.ok && !batch.hosts.is_empty() {
+        for host in &batch.hosts {
+            render_batch_host(out, host);
+        }
+    } else {
+        let seen = match batch.age_secs {
+            Some(age) if !batch.ok => format!("last seen {} ago", format_age_short(age)),
+            _ => "no data".into(),
+        };
+        w!(
+            out,
+            r#"<div class="muted empty"><i class="dot dot-amber"></i>unknown ({seen})</div>"#
+        );
+    }
+    out.push_str(
+        r#"<div class="muted empty">Numbers are the share for batch jobs, not the whole server. Keel books nothing on these servers.</div></section>"#,
+    );
+}
+
+/// One line about this account's runs of the last 7 days.
+fn render_week_line(out: &mut String, week: &WeekSummary) {
+    let label = match week
+        .from_epoch
+        .and_then(|at| DateTime::from_timestamp(at, 0))
+    {
+        Some(from) if !week.full_week => format!("Since {}", from.format("%-d %b")),
+        _ => "Last 7 days".into(),
+    };
+    let text = if !week.readable {
+        "run records unknown".to_string()
+    } else if week.runs == 0 && week.unreadable == 0 {
+        "no runs recorded".to_string()
+    } else {
+        let mut text = format!(
+            "{} run{} · {} waited over a minute",
+            week.runs,
+            if week.runs == 1 { "" } else { "s" },
+            week.long_waits
+        );
+        if week.long_waits > 0 {
+            text.push_str(&format!(
+                " (longest {})",
+                format_age_short(week.longest_wait_secs)
+            ));
+        }
+        text.push_str(&format!(" · {} refused or timed out", week.refused));
+        if week.unreadable > 0 {
+            text.push_str(&format!(" · {} records damaged", week.unreadable));
+        }
+        text
+    };
+    w!(out, r#"<div class="muted empty num">{label}: {text}</div>"#);
+}
+
 fn render_disk(out: &mut String, disk: &WebDiskEntry) {
     let used_pct = if disk.total_gb > 0.0 {
         disk.used_gb / disk.total_gb * 100.0
@@ -1053,7 +1162,8 @@ pub fn render_console(view: &ConsoleView<'_>) -> String {
     w!(
         out,
         r#"<div class="kpi"><div class="kpi-lbl">Tokens, last 24h</div><div class="kpi-val num">{}</div><div class="kpi-sub">{}</div></div>"#,
-        fmt_count(wi.tokens_24h as f64),
+        wi.tokens_24h
+            .map_or_else(|| "not measured".into(), |n| fmt_count(n as f64)),
         value_parts.join(" · ")
     );
     out.push_str("</section>");
@@ -1131,11 +1241,19 @@ pub fn render_console(view: &ConsoleView<'_>) -> String {
         );
     }
     out.push_str(&rows);
+    if let Some(week) = &st.week {
+        render_week_line(&mut out, week);
+    }
     out.push_str("</section>");
 
     // CI on this Mac (read-only macserve view, when configured).
     if let Some(ci) = &st.macserve {
         render_macserve_section(&mut out, ci, now);
+    }
+
+    // Servers booked by another scheduler (read-only, when configured).
+    if let Some(batch) = &st.batch {
+        render_batch_section(&mut out, batch);
     }
 
     // Services.
@@ -1523,7 +1641,7 @@ mod tests {
             worth_it_24h: WorthItSummary {
                 window_hours: 24.0,
                 coverage_hours: 24.0,
-                tokens_24h: 865_664,
+                tokens_24h: Some(865_664),
                 cache_hit_pct_24h: Some(81.0),
                 total_idle_ram_gb_hours_24h: 2487.4,
                 tokens_per_kwh: None,
@@ -1543,6 +1661,8 @@ mod tests {
                 free_gb: 2579.5,
             }],
             macserve: None,
+            batch: None,
+            week: None,
         }
     }
 

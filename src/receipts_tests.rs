@@ -43,6 +43,109 @@ impl Rng {
     }
 }
 
+#[test]
+fn week_counts_waits_and_refusals_and_says_how_far_back_the_records_go() {
+    const DAY: i64 = 86_400_000;
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = KeelConfig {
+        lock_dir: tmp.path().into(),
+        ..KeelConfig::default()
+    };
+    let uid = unsafe { libc::getuid() };
+    let now = Utc::now();
+    let now_ms = now.timestamp_millis();
+    let at = |ms: i64| stamp(DateTime::from_timestamp_millis(ms).unwrap());
+    assert_eq!(
+        week(&cfg, now).unwrap(),
+        WeekSummary {
+            readable: true,
+            ..WeekSummary::default()
+        }
+    );
+
+    let dir = tmp.path().join(RECEIPTS_DIR);
+    fs::create_dir_all(&dir).unwrap();
+    let mut n = 0u64;
+    let mut put = |asked: i64, waited_secs: Option<i64>, reason: Option<EndReason>| {
+        n += 1;
+        let lease = format!("keel-{n:016x}");
+        let run_id = format!("{asked}-{n}");
+        let me = ProcessRef::of(std::process::id());
+        let mut r = sample(&lease, &run_id, ReceiptState::Closed, me);
+        r.requested_at = at(asked);
+        r.grant = waited_secs.map(|s| Grant {
+            granted_at: at(asked + s * 1000),
+            targets: vec!["gpu-1".into()],
+            gpu_mode: GpuMode::Exclusive,
+            ram_gb: 0.0,
+            max_secs: 0,
+            started_at: None,
+            lease_expires_at: None,
+        });
+        r.end = reason.map(|reason| End {
+            reason,
+            detail: None,
+            keel_exit_code: None,
+            command_exit_code: None,
+            command_signal: None,
+            command_ended_at: None,
+            locks_dropped_at: None,
+            released_at: None,
+            leftover_processes: None,
+            remote_unverified: false,
+            held_ms: None,
+            closed_at: at(asked),
+        });
+        fs::write(
+            dir.join(format!("{lease}.{run_id}.json")),
+            serde_json::to_string(&r).unwrap(),
+        )
+        .unwrap();
+    };
+    let first = now_ms - 3 * DAY;
+    put(first, Some(0), Some(EndReason::CommandExited));
+    put(now_ms - DAY, Some(60), Some(EndReason::CommandExited));
+    put(now_ms - DAY, Some(61), Some(EndReason::LeaseExpired));
+    put(now_ms - DAY, Some(937), None);
+    put(now_ms - DAY, None, Some(EndReason::QueueError));
+    put(now_ms - DAY, None, Some(EndReason::QueueTimeout));
+    // Given up by its caller, or still waiting: neither is a refusal.
+    put(now_ms - DAY, None, Some(EndReason::InterruptedBeforeGrant));
+    put(now_ms, None, None);
+    fs::write(
+        dir.join(format!("keel-00000000000000ff.{now_ms}-9.json")),
+        "{",
+    )
+    .unwrap();
+    let mut want = WeekSummary {
+        readable: true,
+        from_epoch: Some(first / 1000),
+        full_week: false,
+        runs: 8,
+        long_waits: 2,
+        longest_wait_secs: 937,
+        refused: 2,
+        unreadable: 1,
+    };
+    assert_eq!(week(&cfg, now).unwrap(), want);
+
+    // Pruned inside the week: the counts start there, not at the oldest receipt left.
+    let pruned = now_ms - 2 * DAY;
+    fs::write(pruned_path(&dir, uid), pruned.to_string()).unwrap();
+    want.from_epoch = Some(pruned / 1000);
+    assert_eq!(week(&cfg, now).unwrap(), want);
+    fs::remove_file(pruned_path(&dir, uid)).unwrap();
+
+    // An older run is not counted, but proves that the records cover the week.
+    put(now_ms - 8 * DAY, Some(5_000), None);
+    want.from_epoch = Some((now_ms - 7 * DAY) / 1000);
+    want.full_week = true;
+    assert_eq!(week(&cfg, now).unwrap(), want);
+
+    fs::write(pruned_path(&dir, uid), "broken").unwrap();
+    assert!(week(&cfg, now).is_err(), "unreadable records are no zero");
+}
+
 /// Retention keeps exactly the newest receipts inside both limits, plus every live run.
 #[test]
 fn seeded_retention_keeps_recent_and_live_receipts_only() {

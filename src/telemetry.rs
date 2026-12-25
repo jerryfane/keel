@@ -135,7 +135,9 @@ pub struct WorthItNodeScore {
 pub struct WorthItSummary {
     pub window_hours: f64,
     pub coverage_hours: f64,
-    pub tokens_24h: u64,
+    /// Generated tokens; `None` when no service reported a token counter twice in the window, so
+    /// nothing was measured.
+    pub tokens_24h: Option<u64>,
     pub cache_hit_pct_24h: Option<f64>,
     pub total_idle_ram_gb_hours_24h: f64,
     pub tokens_per_kwh: Option<f64>,
@@ -2384,6 +2386,7 @@ pub fn compute_worth_it_24h(conn: &Connection, now_ts: i64) -> Result<WorthItSum
         dg: u64,
         dp: u64,
         dc: u64,
+        measured: bool,
     }
     let mut by_svc: HashMap<String, Cnt> = HashMap::new();
     let acc_delta = |prev: &mut Option<u64>, cur: Option<i64>, delta: &mut u64| {
@@ -2408,12 +2411,17 @@ pub fn compute_worth_it_24h(conn: &Connection, now_ts: i64) -> Result<WorthItSum
         .flatten()
     {
         let e = by_svc.entry(svc).or_default();
+        e.measured |= e.pg.is_some() && g.is_some_and(|v| v >= 0);
         acc_delta(&mut e.pg, g, &mut e.dg);
         acc_delta(&mut e.pp, p, &mut e.dp);
         acc_delta(&mut e.pc, c, &mut e.dc);
     }
 
-    let tokens_24h: u64 = by_svc.values().map(|v| v.dg).sum();
+    let tokens_24h: Option<u64> = by_svc
+        .values()
+        .filter(|v| v.measured)
+        .map(|v| v.dg)
+        .reduce(u64::saturating_add);
     let dp: u64 = by_svc.values().map(|v| v.dp).sum();
     let dc: u64 = by_svc.values().map(|v| v.dc).sum();
     let cache_hit_pct_24h =
@@ -2447,8 +2455,9 @@ pub fn compute_worth_it_24h(conn: &Connection, now_ts: i64) -> Result<WorthItSum
         tokens_24h,
         cache_hit_pct_24h,
         total_idle_ram_gb_hours_24h: (total_idle * 10.0).round() / 10.0,
-        tokens_per_kwh: (total_kwh > 0.001 && tokens_24h > 0)
-            .then(|| (tokens_24h as f64 / total_kwh).round()),
+        tokens_per_kwh: tokens_24h
+            .filter(|&tokens| total_kwh > 0.001 && tokens > 0)
+            .map(|tokens| (tokens as f64 / total_kwh).round()),
         by_node,
     })
 }

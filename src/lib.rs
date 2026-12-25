@@ -1,3 +1,4 @@
+pub mod batch_view;
 pub mod config;
 pub mod console;
 pub mod gateway;

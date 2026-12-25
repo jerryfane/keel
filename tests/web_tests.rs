@@ -187,7 +187,7 @@ fn make_test_state(now: i64, caller_label: &str) -> KeelState {
         worth_it_24h: WorthItSummary {
             window_hours: 24.0,
             coverage_hours: 24.0,
-            tokens_24h: 171_400,
+            tokens_24h: Some(171_400),
             cache_hit_pct_24h: Some(82.0),
             total_idle_ram_gb_hours_24h: 120.5,
             tokens_per_kwh: Some(450_000.0),

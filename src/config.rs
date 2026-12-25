@@ -609,6 +609,9 @@ pub struct KeelConfig {
     pub pause_window_label: Option<String>,
     /// Optional path to a read-only `keel.macserve-view/1` JSON snapshot.
     pub macserve_view_path: Option<PathBuf>,
+    /// Optional path to a read-only `fleetup.batch-view/1` JSON snapshot of servers that another
+    /// scheduler books. Keel only shows them.
+    pub batch_view_path: Option<PathBuf>,
     pub private_caller_patterns: Vec<String>,
     pub gpu_process_hints: Vec<String>,
     /// Optional default VRAM threshold (in MiB) propagated to nodes that do not set `external_gpu_mem_mb`.
@@ -692,6 +695,7 @@ impl Default for KeelConfig {
             job_env_keep: default_job_env_keep(),
             pause_window_label: None,
             macserve_view_path: None,
+            batch_view_path: None,
             private_caller_patterns: Vec::new(),
             gpu_process_hints: Vec::new(),
             external_gpu_mem_mb: None,
