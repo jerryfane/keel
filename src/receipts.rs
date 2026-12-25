@@ -726,6 +726,74 @@ fn view(path: &Path, uid: u32, mut receipt: Receipt) -> Result<ReceiptView, Stri
 }
 
 /// Read-only: this account's receipts that fit the filter, newest first.
+/// Counts of the attached runs of the last 7 days, without any run's details.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WeekSummary {
+    /// False when the receipts could not be read; the counts then mean nothing.
+    pub readable: bool,
+    /// Start of the time the receipts cover; `None` without any receipt.
+    pub from_epoch: Option<i64>,
+    /// The receipts cover all 7 days.
+    pub full_week: bool,
+    pub runs: usize,
+    /// Runs that waited longer than `LONG_WAIT_SECS` for their lease.
+    pub long_waits: usize,
+    pub longest_wait_secs: i64,
+    /// Runs the queue refused, or that reached their queue timeout.
+    pub refused: usize,
+    /// Damaged receipts, not counted above.
+    pub unreadable: usize,
+}
+
+/// Shorter waits are not worth a line: Keel samples the machine only every few seconds.
+pub const LONG_WAIT_SECS: i64 = 60;
+
+/// Reads receipts only, without probing any process, so a page can afford it.
+pub fn week(cfg: &KeelConfig, now: DateTime<Utc>) -> Result<WeekSummary, String> {
+    let uid = unsafe { libc::getuid() };
+    let dir = cfg.effective_lock_dir().join(RECEIPTS_DIR);
+    let since = (now - chrono::TimeDelta::days(7)).timestamp_millis();
+    let files = list(&dir, uid)?;
+    let mut sum = WeekSummary {
+        readable: true,
+        ..WeekSummary::default()
+    };
+    for (_, path) in files.iter().take_while(|(ms, _)| *ms >= since) {
+        let receipt = match read(path, uid) {
+            Ok(receipt) => receipt,
+            Err(_) => {
+                // Pruned meanwhile is not damaged.
+                sum.unreadable += usize::from(path.exists());
+                continue;
+            }
+        };
+        sum.runs += 1;
+        match (&receipt.grant, &receipt.end) {
+            (Some(grant), _) => {
+                let wait = DateTime::parse_from_rfc3339(&grant.granted_at)
+                    .ok()
+                    .zip(DateTime::parse_from_rfc3339(&receipt.requested_at).ok())
+                    .map_or(0, |(granted, asked)| (granted - asked).num_seconds());
+                sum.long_waits += usize::from(wait > LONG_WAIT_SECS);
+                sum.longest_wait_secs = sum.longest_wait_secs.max(wait);
+            }
+            (None, Some(end)) => {
+                sum.refused += usize::from(matches!(
+                    end.reason,
+                    EndReason::QueueTimeout | EndReason::QueueError
+                ));
+            }
+            (None, None) => {}
+        }
+    }
+    // Everything up to `pruned_through` may be gone; without pruning, the oldest receipt is the
+    // start of the records.
+    let start = pruned_through(&dir, uid)?.or(files.last().map(|(ms, _)| *ms));
+    sum.full_week = start.is_some_and(|ms| ms <= since);
+    sum.from_epoch = start.map(|ms| ms.max(since) / 1000);
+    Ok(sum)
+}
+
 pub fn find(cfg: &KeelConfig, filter: &Filter, limit: usize) -> Result<ReceiptReport, String> {
     let lease_id = filter.lease_id.as_deref();
     if let Some(id) = lease_id.filter(|id| !is_valid_lease_id(id)) {

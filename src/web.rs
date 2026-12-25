@@ -1,8 +1,10 @@
+use crate::batch_view::{self, BatchView};
 use crate::config::{mask_caller_label, KeelConfig, Priority};
 use crate::console::{node_owner, render_console, ConsoleView};
 use crate::gateway::{LatencyPercentiles, PriorityCounts};
 use crate::macserve_view::{self, MacserveViewSnapshot};
 use crate::queue::{list_queue, GpuMode, QueueViewEntry};
+use crate::receipts::{self, WeekSummary};
 use crate::telemetry::{KeelState, NodeSnapshot, WorthItSummary};
 use chrono::Utc;
 use http_body_util::Full;
@@ -27,6 +29,7 @@ use tokio::sync::Semaphore;
 
 /// How long one history query is reused across console page loads.
 const HISTORY_CACHE_SECS: u64 = 30;
+const WEEK_CACHE_SECS: u64 = 60;
 
 const CSP_HEADER: &str = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'";
 const MAX_WEB_CONNECTIONS: usize = 64;
@@ -179,6 +182,12 @@ pub struct WebStateResponse {
     pub disks: Vec<WebDiskEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub macserve: Option<MacserveViewSnapshot>,
+    /// Servers another scheduler books, for viewing only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch: Option<BatchView>,
+    /// This account's attached runs of the last 7 days.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub week: Option<WeekSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -415,6 +424,8 @@ pub fn sanitize_state_for_web(
         worth_it_24h: state.worth_it_24h.clone(),
         disks,
         macserve: state.macserve.clone(),
+        batch: None,
+        week: None,
     }
 }
 
@@ -480,6 +491,7 @@ pub fn render_snapshot_html(cfg: &KeelConfig, state: &KeelState) -> String {
     if web_state.macserve.is_none() {
         web_state.macserve = macserve_view::load_for_config(cfg, web_state.server_epoch);
     }
+    add_page_extras(cfg, &mut web_state);
     let history = query_history(&cfg.db_path(), 24).ok();
     render_console(&ConsoleView {
         state: &web_state,
@@ -488,6 +500,31 @@ pub fn render_snapshot_html(cfg: &KeelConfig, state: &KeelState) -> String {
         now_epoch: web_state.server_epoch,
         live: false,
     })
+}
+
+/// Parts of the page that come from files of their own, not from the collector's state.
+fn add_page_extras(cfg: &KeelConfig, state: &mut WebStateResponse) {
+    state.batch = batch_view::load_for_config(cfg, state.server_epoch);
+    state.week = Some(cached_week(cfg));
+}
+
+type WeekCache = Mutex<HashMap<PathBuf, (Instant, WeekSummary)>>;
+static WEEK_CACHE: LazyLock<WeekCache> = LazyLock::new(Default::default);
+
+/// The week's run counts, reused briefly: they come from up to 2,000 small files.
+fn cached_week(cfg: &KeelConfig) -> WeekSummary {
+    let ttl = Duration::from_secs(WEEK_CACHE_SECS);
+    let key = cfg.effective_lock_dir().to_path_buf();
+    if let Ok(map) = WEEK_CACHE.lock() {
+        if let Some((_, week)) = map.get(&key).filter(|(at, _)| at.elapsed() < ttl) {
+            return week.clone();
+        }
+    }
+    let week = receipts::week(cfg, Utc::now()).unwrap_or_default();
+    if let Ok(mut map) = WEEK_CACHE.lock() {
+        map.insert(key, (Instant::now(), week.clone()));
+    }
+    week
 }
 
 type HistoryCache = Mutex<HashMap<(PathBuf, u32), (Instant, Arc<WebHistoryResponse>)>>;
@@ -607,6 +644,7 @@ fn load_web_state(cfg: &KeelConfig) -> WebStateResponse {
     let mut web_state = sanitize_state_for_web(&state, &queue, disks, &cfg.private_caller_patterns);
     web_state.pause_window_label = pause_window_label(cfg, &state);
     web_state.macserve = macserve_view::load_for_config(cfg, web_state.server_epoch);
+    add_page_extras(cfg, &mut web_state);
     web_state
 }
 

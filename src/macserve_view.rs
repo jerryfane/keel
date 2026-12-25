@@ -189,7 +189,7 @@ pub fn strip_repo_owner(raw: &str) -> String {
     }
 }
 
-fn sanitize_short(raw: &str, max_len: usize) -> String {
+pub(crate) fn sanitize_short(raw: &str, max_len: usize) -> String {
     raw.trim()
         .chars()
         .filter(|c| !c.is_control())
@@ -209,7 +209,7 @@ fn normalize_pause_class(paused: bool, raw: Option<&str>) -> Option<String> {
     Some(class.to_string())
 }
 
-fn parse_rfc3339_epoch(s: &str) -> Option<i64> {
+pub(crate) fn parse_rfc3339_epoch(s: &str) -> Option<i64> {
     DateTime::parse_from_rfc3339(s.trim())
         .ok()
         .map(|dt| dt.with_timezone(&Utc).timestamp())
@@ -267,7 +267,7 @@ fn unknown_snapshot(
     }
 }
 
-fn expand_tilde(path: &Path) -> PathBuf {
+pub(crate) fn expand_tilde(path: &Path) -> PathBuf {
     if let Some(s) = path.to_str() {
         if let Some(rest) = s.strip_prefix("~/") {
             if let Some(home) = std::env::var_os("HOME") {
@@ -276,6 +276,20 @@ fn expand_tilde(path: &Path) -> PathBuf {
         }
     }
     path.to_path_buf()
+}
+
+/// The text of a view file, or why it cannot be used.
+pub(crate) fn read_bounded(path: &Path) -> Result<String, &'static str> {
+    let file = File::open(path).map_err(|_| "view file missing")?;
+    let mut buf = String::new();
+    let read_bytes = file
+        .take(MAX_VIEW_BYTES + 1)
+        .read_to_string(&mut buf)
+        .map_err(|_| "view file unreadable")?;
+    if read_bytes as u64 > MAX_VIEW_BYTES {
+        return Err("view file too large");
+    }
+    Ok(buf)
 }
 
 /// Load the macserve view if `macserve_view_path` is configured; returns `None` when unset.
@@ -288,16 +302,10 @@ pub fn load_for_config(cfg: &KeelConfig, now_epoch: i64) -> Option<MacserveViewS
 /// Read and validate a `keel.macserve-view/1` file at `path`. Never returns an error;
 /// any missing, unreadable, broken, `ok: false`, or stale (> 90 s) file yields `status: "unknown"`.
 pub fn read_view_file(path: &Path, now_epoch: i64) -> MacserveViewSnapshot {
-    let Ok(file) = File::open(path) else {
-        return unknown_snapshot(None, None, Some("view file missing".into()));
+    let buf = match read_bounded(path) {
+        Ok(buf) => buf,
+        Err(reason) => return unknown_snapshot(None, None, Some(reason.into())),
     };
-    let mut buf = String::new();
-    let Ok(read_bytes) = file.take(MAX_VIEW_BYTES + 1).read_to_string(&mut buf) else {
-        return unknown_snapshot(None, None, Some("view file unreadable".into()));
-    };
-    if read_bytes as u64 > MAX_VIEW_BYTES {
-        return unknown_snapshot(None, None, Some("view file too large".into()));
-    }
     let Ok(raw) = serde_json::from_str::<RawMacserveView>(&buf) else {
         return unknown_snapshot(None, None, Some("invalid view json".into()));
     };

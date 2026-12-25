@@ -1276,18 +1276,25 @@ fn telemetry_counter_reset_and_outage_adversary() {
     };
     let mut s1 = mk(now - 60, true, Some(10_000), Some(100_000), Some(50_000));
     record_and_score(&conn, &cfg, &mut s1).unwrap();
+    assert_eq!(
+        s1.worth_it_24h.tokens_24h, None,
+        "one reading measures nothing"
+    );
     let mut s_out = mk(now - 45, false, Some(0), Some(0), Some(0));
     record_and_score(&conn, &cfg, &mut s_out).unwrap();
     let mut s2 = mk(now - 30, true, Some(10_050), Some(101_000), Some(50_900));
     record_and_score(&conn, &cfg, &mut s2).unwrap();
-    assert_eq!(s2.worth_it_24h.tokens_24h, 50);
+    assert_eq!(s2.worth_it_24h.tokens_24h, Some(50));
     assert_eq!(s2.worth_it_24h.cache_hit_pct_24h, Some(90.0));
     let mut s3 = mk(now - 15, true, Some(20), Some(200), Some(180));
     record_and_score(&conn, &cfg, &mut s3).unwrap();
     let mut s4 = mk(now, true, Some(35), Some(300), Some(270));
     record_and_score(&conn, &cfg, &mut s4).unwrap();
-    assert_eq!(s4.worth_it_24h.tokens_24h, 85);
-    assert_eq!(compute_worth_it_24h(&conn, now).unwrap().tokens_24h, 85);
+    assert_eq!(s4.worth_it_24h.tokens_24h, Some(85));
+    assert_eq!(
+        compute_worth_it_24h(&conn, now).unwrap().tokens_24h,
+        Some(85)
+    );
     assert_eq!(
         parse_prometheus_metrics("a NaN\nb Inf\nc -5\nd 42\n").get("d"),
         Some(&42.0)

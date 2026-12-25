@@ -208,7 +208,7 @@ pub fn format_status_compact(state: &KeelState) -> String {
         out.push_str(&format_ci_section(ci, state.timestamp_epoch, false));
     }
     let wi = &state.worth_it_24h;
-    if !wi.by_node.is_empty() || wi.tokens_24h > 0 {
+    if !wi.by_node.is_empty() || wi.tokens_24h.is_some() {
         let pcts: Vec<String> = wi
             .by_node
             .iter()
@@ -226,7 +226,8 @@ pub fn format_status_compact(state: &KeelState) -> String {
             "24h ({:.1}h cov): {} | tok {} | idle {:.1} GB·h\n",
             wi.coverage_hours,
             pcts.join(" · "),
-            format_tokens(wi.tokens_24h),
+            wi.tokens_24h
+                .map_or_else(|| "not measured".into(), format_tokens),
             wi.total_idle_ram_gb_hours_24h
         ));
     }
