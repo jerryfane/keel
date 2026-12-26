@@ -22,6 +22,8 @@ Without the setting, the section is absent.
 ```
 
 - `state` is `open` (takes new jobs) or `closed` (takes none now); anything else is shown as unknown.
+- `reason` is optional: why a closed host takes no new jobs, in a few plain words (at most 80
+  characters), for example `kept free for a timing test until 18:45`.
 - CPUs and memory are the share set aside for batch jobs, not the whole server.
 - A number that is absent or null is shown as unknown, never as 0.
 - The writer replaces the file as a whole, every 2 minutes. After 10 minutes without a new
