@@ -29,6 +29,7 @@ gpu_process_hints = ["{hint}"]
 name = "mac-1"
 lock_target = "mac-1"
 kind = "macos"
+resident_baseline_gb = 32
 "#
             ),
         )
@@ -226,6 +227,19 @@ fn a_live_lease_does_not_hide_work_outside_keel() {
     unsafe { libc::kill(first.id() as i32, libc::SIGTERM) };
     first.wait().unwrap();
     assert!(!second);
+}
+
+/// Older Macs with a separate GPU never report its memory, which decides only with a baseline.
+#[test]
+fn a_mac_that_never_reports_gpu_memory_still_runs() {
+    let rig = Rig::sampled_busy();
+    let config = fs::read_to_string(rig.path("keel.toml")).unwrap();
+    let config = config.replace("resident_baseline_gb = 32\n", "");
+    fs::write(rig.path("keel.toml"), config).unwrap();
+    rig.gpu(&["no-memory"]);
+    assert!(rig.runs("exclusive"), "after a busy sample");
+    assert!(rig.keel(&["collect", "--once"]).status.success());
+    assert!(rig.runs("exclusive"), "after a sample without the memory");
 }
 
 #[test]
