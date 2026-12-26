@@ -1280,6 +1280,7 @@ fn external_work_now(
         if live.external_manual_busy {
             return (true, live.external_manual_reason);
         }
+        // A Mac names a missing reading as the reason above; Linux does not.
         if !live.reachable || live.gpu_util_pct.is_none() {
             return (true, sampled_reason.map(str::to_owned));
         }

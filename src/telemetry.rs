@@ -564,25 +564,19 @@ pub fn parse_mac_vm_stat(vm_stat_out: &str, total_bytes: u64) -> Option<(f64, f6
     ))
 }
 
-/// What `detect` finds in the process list. When a reading it needs is missing, work outside Keel
-/// would go unseen, so the GPU counts as in use. `ps` lists at least itself: no line means it
-/// failed. `gpu_read` is false when the GPU's load or memory is missing.
+/// What `detect` finds in the process list. `ps` lists at least itself, so without any line it
+/// failed: work outside Keel would go unseen, and the GPU counts as in use.
 fn external_work_in(
     ps_out: Option<&str>,
-    gpu_read: bool,
     detect: impl FnOnce(&str) -> (Vec<ComputeApp>, Option<String>),
 ) -> (Vec<ComputeApp>, Option<String>) {
-    let unknown = |what: &str| Some(format!("external/manual GPU use unknown: cannot {what}"));
-    let Some(out) = ps_out.filter(|out| !out.trim().is_empty()) else {
-        return (Vec::new(), unknown("list processes"));
-    };
-    let (apps, reason) = detect(out);
-    let missing = if gpu_read {
-        None
-    } else {
-        unknown("read the GPU")
-    };
-    (apps, reason.or(missing))
+    match ps_out.filter(|out| !out.trim().is_empty()) {
+        Some(out) => detect(out),
+        None => (
+            Vec::new(),
+            Some("external/manual GPU use unknown: cannot list processes".into()),
+        ),
+    }
 }
 
 pub fn parse_mac_ioreg_metal(ioreg_out: &str) -> (Option<f64>, Option<f64>) {
@@ -1241,24 +1235,29 @@ fn detect_mac_external_gpu_apps_impl(
             )),
         );
     }
-    if lease.is_none() {
-        if !any_mac_service_running {
-            if let Some(util) = gpu_util_pct.filter(|&u| u >= 35.0) {
-                return (
-                    apps,
-                    Some(format!(
-                        "external/manual GPU utilization {util:.0}% (no active lease)"
-                    )),
-                );
-            }
-        }
-        if let Some(alloc) = metal_alloc_gb
-            .filter(|&a| resident_baseline_gb > 0.0 && a > resident_baseline_gb + alloc_slack_gb)
-        {
-            return (apps, Some(format!("external/manual GPU memory {alloc:.1} GB above baseline {resident_baseline_gb:.0} GB")));
-        }
+    // A value that decides here and could not be read counts as in use. Some Macs never report
+    // the memory; it decides only with a baseline.
+    let unread = |what: &str| format!("external/manual GPU use unknown: cannot read its {what}");
+    let mut reason = None;
+    if lease.is_none() && !any_mac_service_running {
+        reason = match gpu_util_pct {
+            None => Some(unread("load")),
+            Some(util) if util >= 35.0 => Some(format!(
+                "external/manual GPU utilization {util:.0}% (no active lease)"
+            )),
+            Some(_) => None,
+        };
     }
-    (apps, None)
+    if lease.is_none() && reason.is_none() && resident_baseline_gb > 0.0 {
+        reason = match metal_alloc_gb {
+            None => Some(unread("memory")),
+            Some(alloc) if alloc > resident_baseline_gb + alloc_slack_gb => Some(format!(
+                "external/manual GPU memory {alloc:.1} GB above baseline {resident_baseline_gb:.0} GB"
+            )),
+            Some(_) => None,
+        };
+    }
+    (apps, reason)
 }
 
 async fn http_get_text(
@@ -1466,9 +1465,7 @@ pub fn probe_mac_hardware_inline(
         &run_stdout("ioreg", &["-r", "-d", "1", "-c", "IOAccelerator"]).unwrap_or_default(),
     );
     let ps_out = run_stdout("/bin/ps", &["-axo", "pid=,ppid=,pgid=,rss=,args="]);
-    // Next to a lease, the GPU's load says nothing about work outside Keel.
-    let gpu_read = lease.is_some() || (gpu_util.is_some() && metal_alloc.is_some());
-    let (apps, ext_reason) = external_work_in(ps_out.as_deref(), gpu_read, |ps_out| {
+    let (apps, ext_reason) = external_work_in(ps_out.as_deref(), |ps_out| {
         detect_mac_external_gpu_apps_impl(
             ps_out,
             true,
@@ -2902,8 +2899,8 @@ mod metal_alloc_slack_tests {
     #[test]
     fn without_a_process_list_the_gpu_counts_as_in_use() {
         let idle = |_: &str| (Vec::new(), None);
-        assert!(external_work_in(None, true, idle).1.is_some());
-        assert!(external_work_in(Some("\n"), true, idle).1.is_some());
-        assert_eq!(external_work_in(Some("1 0 1 9 init"), true, idle).1, None);
+        assert!(external_work_in(None, idle).1.is_some());
+        assert!(external_work_in(Some("\n"), idle).1.is_some());
+        assert_eq!(external_work_in(Some("1 0 1 9 init"), idle).1, None);
     }
 }
