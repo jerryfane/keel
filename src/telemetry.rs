@@ -2323,7 +2323,7 @@ pub fn record_and_score(
         }
     }
     // Two months, so that the last 30 days can be compared with the 30 before.
-    let cutoff = ts - 62 * 86_400;
+    let cutoff = ts - crate::receipts::RETENTION_MS / 1000;
     for table in ["telemetry_samples", "service_counters", "cpu_samples"] {
         let _ = conn.execute(
             &format!("DELETE FROM {table} WHERE ts_epoch < ?1"),

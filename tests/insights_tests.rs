@@ -33,6 +33,7 @@ fn config(dir: &TempDir) -> KeelConfig {
         nodes: vec![node("mac")],
         private_caller_patterns: vec!["secret".into()],
         ci_runs_path: Some(dir.path().join("ci-runs.json")),
+        macserve_view_path: Some(dir.path().join("ci-now.json")),
         ..KeelConfig::default()
     }
 }
@@ -95,6 +96,23 @@ async fn the_report_shows_load_and_runs_and_nothing_private() {
         conn.execute("INSERT INTO cpu_samples VALUES (?1,'mac',30)", [ts])
             .unwrap();
     }
+    let day = 86_400;
+    receipt(
+        &receipts,
+        "long",
+        now - 10 * day,
+        now - 10 * day,
+        now - 3_600,
+        0,
+    );
+    receipt(
+        &receipts,
+        "over",
+        now - 10 * day - 1,
+        now - 10 * day,
+        now - day,
+        0,
+    );
     receipt(&receipts, "builder", now - 900, now - 800, now - 600, 0);
     receipt(&receipts, "secret/job", now - 500, now - 499, now - 400, 3);
     let ci = |state: &str, start: Value, end: Value| {
@@ -103,6 +121,10 @@ async fn the_report_shows_load_and_runs_and_nothing_private() {
     let file = json!({"schema": "keel.ci-runs/1", "generated_at": stamp(now), "since": now - 9_000,
         "runs": [ci("failed", json!(now - 290), json!(now - 200)), ci("queued", json!(null), json!(null))]});
     fs::write(dir.path().join("ci-runs.json"), file.to_string()).unwrap();
+    let file = json!({"schema": "keel.macserve-view/1", "written_at": stamp(now), "ok": true,
+        "paused": false, "pause_reason": null, "queued": [],
+        "running": [{"repo": "org/secret-app", "kind": "build", "started_at": stamp(now - 60)}]});
+    fs::write(dir.path().join("ci-now.json"), file.to_string()).unwrap();
 
     let server = start_web_server(Arc::new(cfg), "127.0.0.1:0", false)
         .await
@@ -126,13 +148,14 @@ async fn the_report_shows_load_and_runs_and_nothing_private() {
     assert_eq!(
         runs,
         [
+            ("long", "ok"),
             ("builder", "ok"),
             ("secret (private)", "failed"),
             ("app", "failed"),
             ("app", "waiting"),
         ]
     );
-    let first = &report["runs"][0];
+    let first = &report["runs"][1];
     assert_eq!(first["asked"], now - 900);
     assert_eq!(first["start"], now - 800);
     assert_eq!(first["end"], now - 600);
@@ -157,7 +180,9 @@ async fn the_report_shows_load_and_runs_and_nothing_private() {
     assert!(page.contains(r#"id="app""#));
     assert!(!page.contains("http://www.w3.org/1999") && !page.contains("https://"));
     let live = get(server.bound_addr, "/data?now").await;
-    assert!(serde_json::from_str::<Value>(&live).unwrap()["report"].is_null());
+    let live = serde_json::from_str::<Value>(&live).unwrap();
+    assert!(live["report"].is_null());
+    assert_eq!(live["now"]["ci"]["running"][0]["repo"], "secret (private)");
     server.shutdown().await;
 }
 
@@ -179,7 +204,12 @@ fn hold_messages_are_sorted_into_causes() {
             "8 GB RAM reservation leaves 60 GB free, need 66",
             WaitCause::Memory,
         ),
+        (
+            "studio GPU 91°C: thermal hold, new GPU leases wait until it cools to 75°C",
+            WaitCause::Heat,
+        ),
     ] {
-        assert_eq!(WaitCause::of(text), cause, "{text}");
+        assert_eq!(WaitCause::of(text), Some(cause), "{text}");
     }
+    assert_eq!(WaitCause::of("something new"), None);
 }

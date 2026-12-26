@@ -10,6 +10,7 @@
 
 use crate::config::{KeelConfig, Priority};
 use crate::lease_holders::LeaseHolders;
+use crate::macserve_view::parse_rfc3339_epoch;
 use crate::memory::locked_file;
 use crate::queue::{ensure_subdir, is_valid_lease_id};
 use crate::scheduler::GpuMode;
@@ -88,24 +89,30 @@ pub enum WaitCause {
     /// Not enough free memory, or memory not measured.
     Memory,
     PauseWindow,
+    /// The GPU was too warm.
+    Heat,
     /// The machine could not be reached or is fenced.
     Machine,
 }
 
 impl WaitCause {
-    /// From the text the queue prints while it waits.
-    pub fn of(reason: &str) -> Self {
+    /// From the text the queue prints while it waits; `None` for one it does not know.
+    pub fn of(reason: &str) -> Option<Self> {
         let has = |parts: &[&str]| parts.iter().any(|p| reason.contains(p));
         if has(&["GPU lock", "queued behind"]) {
-            Self::AnotherRun
+            Some(Self::AnotherRun)
         } else if has(&["external/manual"]) {
-            Self::OutsideWork
+            Some(Self::OutsideWork)
         } else if has(&["pause window", "pause-window", "pause_window"]) {
-            Self::PauseWindow
+            Some(Self::PauseWindow)
+        } else if has(&["thermal hold"]) {
+            Some(Self::Heat)
         } else if has(&["unreachable", "fenced"]) {
-            Self::Machine
+            Some(Self::Machine)
+        } else if has(&["RAM", "memory"]) {
+            Some(Self::Memory)
         } else {
-            Self::Memory
+            None
         }
     }
 }
@@ -121,7 +128,7 @@ impl WaitLog {
     pub fn held_by(&mut self, reason: &str) {
         let at = Instant::now();
         self.settle(at);
-        self.now = Some((WaitCause::of(reason), at));
+        self.now = WaitCause::of(reason).map(|cause| (cause, at));
     }
 
     fn settle(&mut self, at: Instant) {
@@ -237,7 +244,8 @@ pub struct Receipt {
     /// `requested_at + queue_timeout_secs`; null when the wait has no limit. Not a lease expiry.
     pub queue_deadline_at: Option<String>,
     pub request: Request,
-    /// What the run waited for longest; absent when it did not wait, and before 0.3.1.
+    /// What the run waited for longest; absent when it did not wait, when the reason was not
+    /// known, and in receipts of older versions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waited_for: Option<WaitCause>,
     pub grant: Option<Grant>,
@@ -905,8 +913,20 @@ fn read_once(path: &Path, uid: u32) -> Result<Arc<Receipt>, String> {
     Ok(receipt)
 }
 
-/// Runs that were asked for since `epoch`, or were still going on then.
+/// Runs that were asked for since `epoch`, ended after it, or still go on.
 pub(crate) fn since(cfg: &KeelConfig, epoch: i64) -> Result<Since, String> {
+    select(cfg, |asked, r, alive| {
+        asked >= epoch * 1000
+            || alive
+            || r.end.as_ref().is_some_and(|e| {
+                let at = e.released_at.as_ref().unwrap_or(&e.closed_at);
+                parse_rfc3339_epoch(at).is_some_and(|t| t >= epoch)
+            })
+    })
+}
+
+/// The receipts `keep` wants, by time asked for (epoch milliseconds), content and liveness.
+fn select(cfg: &KeelConfig, keep: impl Fn(i64, &Receipt, bool) -> bool) -> Result<Since, String> {
     let uid = unsafe { libc::getuid() };
     let dir = cfg.effective_lock_dir().join(RECEIPTS_DIR);
     let files = list(&dir, uid)?;
@@ -918,14 +938,14 @@ pub(crate) fn since(cfg: &KeelConfig, epoch: i64) -> Result<Since, String> {
             .map(|ms| ms / 1000),
         unreadable: 0,
     };
-    // A run that began up to a day earlier can reach into the time asked for.
-    let from_ms = (epoch - 86_400) * 1000;
-    for (_, path) in files.iter().take_while(|(ms, _)| *ms >= from_ms) {
+    for (asked, path) in &files {
         match read_once(path, uid) {
             Ok(r) => {
                 let alive =
                     r.state != ReceiptState::Closed && probe(&r.supervisor) != Liveness::Gone;
-                out.receipts.push((r, alive));
+                if keep(*asked, &r, alive) {
+                    out.receipts.push((r, alive));
+                }
             }
             Err(_) => out.unreadable += usize::from(path.exists()),
         }
@@ -940,9 +960,7 @@ pub(crate) fn since(cfg: &KeelConfig, epoch: i64) -> Result<Since, String> {
 
 /// Runs that go on or wait now, newest first.
 pub(crate) fn open(cfg: &KeelConfig) -> Vec<Arc<Receipt>> {
-    let week = Utc::now().timestamp() - 7 * 86_400;
-    let mut found = since(cfg, week).map_or(Vec::new(), |s| s.receipts);
-    found.retain(|(_, alive)| *alive);
+    let found = select(cfg, |_, _, alive| alive).map_or(Vec::new(), |s| s.receipts);
     found.into_iter().map(|(r, _)| r).collect()
 }
 

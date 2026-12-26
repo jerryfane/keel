@@ -5,7 +5,7 @@ how well it was used, by whom, who waited, when it is quiet, and which time was 
 nodes, `/` stays the console, and the console is always at `/console`.
 
 The range is in the address (`/?hours=6`, `24`, `168` or `720`), zoom and project filter behind the `#`.
-Dates and hours are shown in the time zone of the pause window.
+Dates and hours are Dubai time, whatever the viewer's own time zone.
 
 ## What the numbers mean
 
@@ -18,7 +18,7 @@ Dates and hours are shown in the time zone of the pause window.
 - Something that was not measured is left out or hatched, never shown as 0.
 
 Keel runs come from the [run receipts](run-receipts.md), load from the telemetry store. Both are kept
-for 62 days. Processor load is recorded by the web page's sampler since this version.
+for 62 days. Processor load is recorded by `keel collect` since this version.
 
 ## CI jobs
 

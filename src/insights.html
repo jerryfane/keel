@@ -82,6 +82,7 @@ h2{font-size:17px;font-weight:640}
 .dist{display:grid;grid-template-columns:auto 1fr auto;gap:5px 12px;align-items:center;font-size:13.5px;color:var(--ink-2);margin-bottom:16px}
 .dist i{display:block;height:9px;border-radius:4px;background:var(--ok);min-width:0}
 .h3{font-weight:620;margin:14px 0 4px;font-size:14px}
+.stale .card{opacity:.4;transition:opacity .2s .15s}
 #heat{display:grid;grid-template-columns:34px repeat(24,minmax(0,1fr));gap:2px;font-size:12px;color:var(--ink-3)}
 #heat i{display:block;height:24px;border-radius:3px;border:1px solid var(--line);cursor:default}
 #heat i.none{background:repeating-linear-gradient(135deg,transparent 0 4px,var(--line) 4px 5px)}
@@ -193,7 +194,7 @@ const words = v => String(v).replace(/[_-]+/g, ' ');
 
 const KINDS = { build: 'Build', simulator_ui_test: 'App test', simulator_script: 'Script test', unit_test: 'Unit test', ios_archive: 'Release build' };
 const RESULTS = { ok: 'finished', failed: 'failed', timeout: 'ran out of time', refused: 'never got its turn', stopped: 'stopped', running: 'running', waiting: 'waiting', unknown: 'end not recorded' };
-const CAUSES = { another_run: 'another run was using it', outside_work: 'other work was on the graphics', memory: 'not enough free memory', pause_window: 'a pause was planned', machine: 'the machine could not be reached', ci: 'other CI jobs were running', unknown: 'not recorded' };
+const CAUSES = { another_run: 'another run was using it', outside_work: 'other work was on the graphics', memory: 'not enough free memory', pause_window: 'a pause was planned', heat: 'the graphics were too warm', machine: 'the machine could not be reached', ci: 'other CI jobs were running', unknown: 'not recorded' };
 const title = r => r.source === 'ci' ? [KINDS[r.kind] || words(r.kind), r.part && words(r.part)].filter(Boolean).join(': ') : 'Keel run';
 const idOf = r => [r.source, r.project, r.asked, r.kind, r.part, r.start].join('|');
 
@@ -293,7 +294,9 @@ function renderNow() {
   } else if (now.outside) {
     head = 'Busy: someone uses the graphics without telling Keel'; sub = 'Keel cannot know until when.';
   } else if (keel.length) {
-    head = 'Free for more work'; sub = `${list(keel.map(r => r.project))} ${keel.length === 1 ? 'runs' : 'run'} something that leaves room for others.`;
+    const heavy = now.gpu_pct >= 50;
+    head = heavy ? `Busy: ${list(keel.map(r => r.project))} ${new Set(keel.map(r => r.project)).size === 1 ? 'uses' : 'use'} the graphics` : 'Free for more work';
+    sub = heavy ? 'Work without graphics can still run next to it.' : `${list(keel.map(r => r.project))} ${keel.length === 1 ? 'runs' : 'run'} something that leaves room for others.`;
   } else if (ci.paused) {
     head = 'Free, CI is paused' + (ci.reserved_until ? ` until ${clock(ci.reserved_until)}` : '');
   } else head = 'Free now';
@@ -662,9 +665,16 @@ function render() {
   if (at >= 0 && !f.isConnected) home.querySelectorAll('button,[tabindex]')[at]?.focus({ preventScroll: true });
   keepHint();
 }
-let asking = 0, nextReport = 0;
+// A report counts as due until it has arrived; only the choice of another range overtakes it.
+let asking = 0, nextReport = 0, onItsWay = null;
 async function load(full) {
+  if (onItsWay === hours) return;
   const mineIs = ++asking, wanted = hours;
+  if (full) {
+    onItsWay = hours; nextReport = 0;
+    // The figures of the previous range fade until those of the chosen one are here.
+    $('app').classList.toggle('stale', !!rep && rep.hours !== wanted);
+  }
   try {
     const res = await fetch(full ? '/data?hours=' + wanted : '/data?now', { cache: 'no-store', signal: AbortSignal.timeout(20000) });
     if (!res.ok) throw new Error(res.status);
@@ -672,7 +682,7 @@ async function load(full) {
     if (mineIs !== asking || wanted !== hours) return;
     now = d.now; skew = now.epoch - Date.now() / 1000; contact = now.epoch; failed = 0;
     if (d.report) {
-      rep = d.report; runs = rep.runs;
+      rep = d.report; runs = rep.runs; $('app').classList.remove('stale');
       // Nothing to show before the first record of any kind.
       rep.from = Math.max(rep.from, Math.min(...Object.values(rep.since).filter(v => v != null), rep.to - 3600)); nextReport = Date.now() + (hours > 168 ? 240000 : 60000);
       if (view && (view[1] <= rep.from || view[0] >= rep.to)) view = null;
@@ -682,6 +692,8 @@ async function load(full) {
     if (mineIs !== asking) return;
     failed++;
     if (now) renderNow(); else if (failed > 1) { put('headline', 'Unknown'); put('sub', 'The Mac can’t be reached at the moment. This page keeps trying.'); $('live').textContent = 'No contact'; }
+  } finally {
+    if (full && mineIs === asking) onItsWay = null;
   }
 }
 readAddress(); ranges(); setUpChart(); keepHint = setUpHints();

@@ -138,6 +138,10 @@ struct CiRuns {
     runs: Vec<Run>,
 }
 
+fn ci_project(repo: &str, private: &[String]) -> String {
+    sanitize_short(&mask_caller_label(repo, private).0, 48)
+}
+
 fn read_ci_runs(path: &Path, private: &[String]) -> Option<CiRuns> {
     let mut raw = String::new();
     File::open(path)
@@ -165,7 +169,7 @@ fn read_ci_runs(path: &Path, private: &[String]) -> Option<CiRuns> {
             };
             Run {
                 source: "ci",
-                project: sanitize_short(&mask_caller_label(&project, private).0, 48),
+                project: ci_project(&project, private),
                 kind: sanitize_short(&kind, 48),
                 part: part.map(|p| sanitize_short(&p, 48)),
                 asked,
@@ -398,22 +402,22 @@ struct Now<'a> {
     /// Keel runs that run or wait now.
     runs: Vec<Run>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    ci: Option<NowCi<'a>>,
+    ci: Option<NowCi>,
     models: Vec<NowModel<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     batch: Option<&'a BatchView>,
 }
 
 #[derive(Debug, Serialize)]
-struct NowCi<'a> {
+struct NowCi {
     known: bool,
     paused: bool,
     /// CI keeps the machine free for one run until then.
     reserved_until: Option<i64>,
     /// Start and end of the next time set aside for image work.
     next_images: Option<(i64, i64)>,
-    running: &'a [CiJobView],
-    waiting: &'a [CiJobView],
+    running: Vec<CiJobView>,
+    waiting: Vec<CiJobView>,
 }
 
 #[derive(Debug, Serialize)]
@@ -441,6 +445,15 @@ fn now_json(cfg: &KeelConfig, state: &WebStateResponse) -> String {
         .iter()
         .filter_map(|r| keel_run(r, true, &cfg.private_caller_patterns))
         .collect();
+    // Named as in the report, so that the page can match the two.
+    let masked = |jobs: &[CiJobView]| {
+        jobs.iter()
+            .map(|job| CiJobView {
+                repo: ci_project(&job.repo, &cfg.private_caller_patterns),
+                ..job.clone()
+            })
+            .collect()
+    };
     let now = Now {
         epoch: state.server_epoch,
         measured,
@@ -460,8 +473,8 @@ fn now_json(cfg: &KeelConfig, state: &WebStateResponse) -> String {
                 .next_image_block
                 .as_ref()
                 .map(|b| (b.start_epoch, b.end_epoch)),
-            running: &ci.running,
-            waiting: &ci.queued,
+            running: masked(&ci.running),
+            waiting: masked(&ci.queued),
         }),
         models: state
             .services
