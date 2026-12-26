@@ -172,9 +172,11 @@ fn only_a_worker_without_a_lease_counts_as_outside_work() {
     assert!(shared, "the second run did not get the shared GPU");
 
     let mut outside = Command::new(rig.worker()).arg("300").spawn().unwrap();
+    let node = sample();
     let ran = rig.runs("shared");
     outside.kill().unwrap();
     outside.wait().unwrap();
+    assert_eq!(node["external_manual_busy"], true, "{node}");
     assert!(!ran);
 }
 
