@@ -26,4 +26,4 @@ Without the setting, the section is absent.
 - A number that is absent or null is shown as unknown, never as 0.
 - The writer replaces the file as a whole, every 2 minutes. After 10 minutes without a new
   `generated_at`, the whole section is unknown; the same holds per host for `sampled_at`.
-- A file that is too large (see `read_bounded`), damaged, or of another `schema` is unknown too.
+- A file over 512 KiB, a damaged file, or another `schema` is unknown too.

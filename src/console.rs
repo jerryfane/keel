@@ -920,6 +920,9 @@ fn render_week_line(out: &mut String, week: &WeekSummary) {
             ));
         }
         text.push_str(&format!(" · {} refused or timed out", week.refused));
+        if week.undecided > 0 {
+            text.push_str(&format!(" · {} still waiting or cut off", week.undecided));
+        }
         if week.unreadable > 0 {
             text.push_str(&format!(" · {} records damaged", week.unreadable));
         }
@@ -1422,8 +1425,8 @@ small{font-size:.6em;font-weight:600;color:var(--fg-2)}
 .grid{display:grid;grid-template-columns:minmax(0,1fr);gap:12px}
 @media(min-width:860px){.kpis{grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}.grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
 .card{background:var(--surface);border:1px solid var(--border);border-radius:var(--r);padding:14px 15px;min-width:0}
-.card-hd{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;margin-bottom:12px}
-.card-hd{flex-wrap:wrap}.card-hd>div{flex:1 1 55%;min-width:0}.card-hd .pill{white-space:normal}
+.card-hd{display:flex;flex-wrap:wrap;align-items:flex-start;justify-content:space-between;gap:10px;margin-bottom:12px}
+.card-hd>div{flex:1 1 55%;min-width:0}.card-hd .pill{white-space:normal}
 .card-name{font-size:15px;font-weight:650;letter-spacing:-.01em;word-break:break-word}
 .card-sub{font-size:12px;color:var(--muted);margin-top:1px;word-break:break-word}
 .tag{display:inline-block;font-family:var(--mono);font-size:10.5px;font-weight:700;letter-spacing:.06em;padding:1px 6px;border-radius:5px;background:var(--surface-2);border:1px solid var(--border-2);color:var(--fg-2);vertical-align:1px}

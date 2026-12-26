@@ -229,10 +229,41 @@ fn a_live_lease_does_not_hide_work_outside_keel() {
 }
 
 #[test]
+fn a_linux_gpu_is_read_again_too() {
+    let rig = Rig::sampled_busy();
+    let config = fs::read_to_string(rig.path("keel.toml")).unwrap();
+    let config = config.replace("\"macos\"", "\"linux-nvidia\"");
+    fs::write(rig.path("keel.toml"), config).unwrap();
+    let util = rig.path("util").display().to_string();
+    rig.tool(
+        "nvidia-smi",
+        &format!(
+            r#"u=$(cat "{util}")
+case "$*" in
+*compute-apps*) [ "$u" = 3 ] || echo "4242, python, 19000" ;;
+*) echo "Stand-in, $u, 40, 100, 0, 81920" ;;
+esac"#
+        ),
+    );
+    assert!(rig.keel(&["collect", "--once"]).status.success());
+    let state = fs::read_to_string(rig.path("state/state.json")).unwrap();
+    assert!(state.contains("4242"), "{state}");
+    rig.gpu(&["3"]);
+    assert!(rig.runs("exclusive"));
+}
+
+#[test]
 fn a_failed_reading_never_counts_as_free() {
     let rig = Rig::sampled_busy();
     for reading in ["broken", "no-memory"] {
         rig.gpu(&[reading]);
         assert!(!rig.runs("exclusive"), "{reading}");
+    }
+    // Neither does a sample taken with such a reading.
+    for reading in ["broken", "no-memory"] {
+        rig.gpu(&[reading]);
+        assert!(rig.keel(&["collect", "--once"]).status.success());
+        rig.gpu(&["90"]);
+        assert!(!rig.runs("exclusive"), "sampled {reading}");
     }
 }

@@ -137,8 +137,6 @@ pub struct WorthItSummary {
     pub coverage_hours: f64,
     /// Generated tokens; `None` when no service reported a token counter twice in the window, so
     /// nothing was measured.
-    /// Builds from before 25 December 2026 cannot read a null here, so after an update or a
-    /// rollback restart `keel collect`, `keel daemon` and `keel web` together.
     pub tokens_24h: Option<u64>,
     pub cache_hit_pct_24h: Option<f64>,
     pub total_idle_ram_gb_hours_24h: f64,
@@ -566,19 +564,25 @@ pub fn parse_mac_vm_stat(vm_stat_out: &str, total_bytes: u64) -> Option<(f64, f6
     ))
 }
 
-/// What `detect` finds in the process list. `ps` lists at least itself, so without any line it
-/// failed: work outside Keel would go unseen, and the GPU counts as in use.
+/// What `detect` finds in the process list. When a reading it needs is missing, work outside Keel
+/// would go unseen, so the GPU counts as in use. `ps` lists at least itself: no line means it
+/// failed. `gpu_read` is false when the GPU's load or memory is missing.
 fn external_work_in(
     ps_out: Option<&str>,
+    gpu_read: bool,
     detect: impl FnOnce(&str) -> (Vec<ComputeApp>, Option<String>),
 ) -> (Vec<ComputeApp>, Option<String>) {
-    match ps_out.filter(|out| !out.trim().is_empty()) {
-        Some(out) => detect(out),
-        None => (
-            Vec::new(),
-            Some("external/manual GPU use unknown: cannot list processes".into()),
-        ),
-    }
+    let unknown = |what: &str| Some(format!("external/manual GPU use unknown: cannot {what}"));
+    let Some(out) = ps_out.filter(|out| !out.trim().is_empty()) else {
+        return (Vec::new(), unknown("list processes"));
+    };
+    let (apps, reason) = detect(out);
+    let missing = if gpu_read {
+        None
+    } else {
+        unknown("read the GPU")
+    };
+    (apps, reason.or(missing))
 }
 
 pub fn parse_mac_ioreg_metal(ioreg_out: &str) -> (Option<f64>, Option<f64>) {
@@ -1462,7 +1466,9 @@ pub fn probe_mac_hardware_inline(
         &run_stdout("ioreg", &["-r", "-d", "1", "-c", "IOAccelerator"]).unwrap_or_default(),
     );
     let ps_out = run_stdout("/bin/ps", &["-axo", "pid=,ppid=,pgid=,rss=,args="]);
-    let (apps, ext_reason) = external_work_in(ps_out.as_deref(), |ps_out| {
+    // Next to a lease, the GPU's load says nothing about work outside Keel.
+    let gpu_read = lease.is_some() || (gpu_util.is_some() && metal_alloc.is_some());
+    let (apps, ext_reason) = external_work_in(ps_out.as_deref(), gpu_read, |ps_out| {
         detect_mac_external_gpu_apps_impl(
             ps_out,
             true,
@@ -2896,8 +2902,8 @@ mod metal_alloc_slack_tests {
     #[test]
     fn without_a_process_list_the_gpu_counts_as_in_use() {
         let idle = |_: &str| (Vec::new(), None);
-        assert!(external_work_in(None, idle).1.is_some());
-        assert!(external_work_in(Some("\n"), idle).1.is_some());
-        assert_eq!(external_work_in(Some("1 0 1 9 init"), idle).1, None);
+        assert!(external_work_in(None, true, idle).1.is_some());
+        assert!(external_work_in(Some("\n"), true, idle).1.is_some());
+        assert_eq!(external_work_in(Some("1 0 1 9 init"), true, idle).1, None);
     }
 }

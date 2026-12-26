@@ -41,6 +41,10 @@ use `cargo build --release --locked` and run `./target/release/keel status`.
 | A static HTML snapshot | `keel dashboard --out keel.html` |
 | The read-only console on `127.0.0.1:18910` | `keel web` |
 
+After an update or a rollback, restart `keel collect`, `keel daemon` and
+`keel web` together: they read each other's files, and an older version may
+not understand those of a newer one.
+
 **Before reserving RAM**, leave this running in its own terminal. It also
 keeps the web console up to date. `keel collect --once` saves a snapshot but
 doesn't start the memory sampler.
