@@ -25,6 +25,7 @@ struct RawHost {
     mem_used_gb: Option<f64>,
     jobs_running: Option<u64>,
     jobs_waiting: Option<u64>,
+    reason: Option<String>,
     sampled_at: Option<String>,
 }
 
@@ -56,6 +57,9 @@ pub struct BatchHostView {
     pub mem_used_gb: Option<f64>,
     pub jobs_running: Option<u64>,
     pub jobs_waiting: Option<u64>,
+    /// Why a closed host takes no new jobs, in the writer's words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     /// Age of the last reading of this host.
     pub age_secs: Option<i64>,
 }
@@ -108,6 +112,7 @@ fn host_view(raw: RawHost, now_epoch: i64) -> Option<BatchHostView> {
             mem_used_gb: None,
             jobs_running: None,
             jobs_waiting: None,
+            reason: None,
             age_secs,
         });
     }
@@ -121,6 +126,11 @@ fn host_view(raw: RawHost, now_epoch: i64) -> Option<BatchHostView> {
         mem_used_gb: amount(raw.mem_used_gb),
         jobs_running: raw.jobs_running,
         jobs_waiting: raw.jobs_waiting,
+        reason: raw
+            .reason
+            .filter(|_| state == BatchHostState::Closed)
+            .map(|r| sanitize_short(&r, 80))
+            .filter(|r| !r.is_empty()),
         age_secs,
     })
 }

@@ -282,6 +282,7 @@ function renderNow() {
   const keel = now.runs.filter(r => r.result === 'running'), alone = keel.find(r => r.gpu === 'exclusive');
   const waiting = [...now.runs.filter(r => r.result === 'waiting'), ...ci.waiting.map(j => ({ source: 'ci', project: j.repo, kind: j.kind, part: j.shard, asked: started(j), result: 'waiting' }))];
   const list = xs => { const u = [...new Set(xs)]; return u.length < 3 ? u.join(' and ') : u.slice(0, 2).join(', ') + ' and ' + (u.length - 2) + ' more'; };
+  const heavy = now.gpu_pct >= 50, on = [...new Set(keel.filter(r => r.gpu !== 'none').map(r => r.project))];
   let head, sub = '';
   if (alone) {
     head = `Busy: ${alone.project} has it alone` + (alone.until ? ` until ${clock(alone.until)} at the latest` : '');
@@ -290,13 +291,15 @@ function renderNow() {
     const left = ciRuns.map(j => { const d = expected(j); return d && j.start ? j.start + d : null; }), known = left.filter(v => v);
     const until = known.length ? Math.max(...known) : null;
     head = `Busy: CI tests ${list(ciRuns.map(j => j.project))}` + (until ? until > epoch() + 60 ? `, probably until ${clock(until)}` : ', ending any moment' : '');
-    sub = (until ? 'Estimated from how long the same jobs usually take. ' : '') + 'Light work can still run next to it.';
+    sub = (heavy && on.length ? `${list(on)} ${on.length === 1 ? 'uses' : 'use'} the graphics. ` : '') + (until ? 'The time is estimated from how long the same jobs usually take. ' : '') + (heavy ? 'Work without graphics can still run next to it.' : 'Light work can still run next to it.');
   } else if (now.outside) {
     head = 'Busy: someone uses the graphics without telling Keel'; sub = 'Keel cannot know until when.';
+  } else if (heavy) {
+    head = on.length ? `Busy: ${list(on)} ${on.length === 1 ? 'uses' : 'use'} the graphics` : 'Busy: the graphics are in use';
+    sub = 'Work without graphics can still run next to it.';
   } else if (keel.length) {
-    const heavy = now.gpu_pct >= 50, on = [...new Set(keel.filter(r => r.gpu !== 'none').map(r => r.project))];
-    head = !heavy ? 'Free for more work' : on.length ? `Busy: ${list(on)} ${on.length === 1 ? 'uses' : 'use'} the graphics` : 'Busy: the graphics are in use';
-    sub = heavy ? 'Work without graphics can still run next to it.' : `${list(keel.map(r => r.project))} ${keel.length === 1 ? 'runs' : 'run'} something that leaves room for others.`;
+    head = 'Free for more work';
+    sub = `${list(keel.map(r => r.project))} ${keel.length === 1 ? 'runs' : 'run'} something that leaves room for others.`;
   } else if (ci.paused) {
     head = 'Free, CI is paused' + (ci.reserved_until ? ` until ${clock(ci.reserved_until)}` : '');
   } else head = 'Free now';
@@ -342,7 +345,7 @@ function renderKpis() {
 const waitsIn = (a, b) => mine().filter(r => r.asked >= a && r.asked < b && r.result !== 'unknown').map(run => ({ run, wait: Math.max(0, waitOf(run) ?? 0) })).sort((x, y) => x.wait - y.wait);
 
 // ---- the large chart ----
-let geo = null;
+let geo = null, drawn = () => {};
 const LOAD_H = 150, RAM_H = 54, BAR = 9;
 function niceTicks(a, b, width) {
   const steps = [60, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, DAY, 2 * DAY, 5 * DAY, 7 * DAY];
@@ -439,7 +442,7 @@ function renderChart() {
   const key = (c, t, bar) => h('span', {}, h('i', { style: { background: c }, class: bar ? 'b' : '' }), t);
   put('legend', key('var(--gpu)', 'Graphics, thin line is the peak'), rep.since.cpu && key('var(--cpu)', rep.since.cpu > a + 600 ? `Processor, recorded since ${when(rep.since.cpu)}` : 'Processor'), key('var(--ram)', 'Memory in use'),
     key('var(--ok)', 'Keel run', 1), key('var(--ci)', 'CI job', 1), key('var(--bad)', 'Failed', 1), key('var(--stop)', 'Stopped', 1), key('var(--wait)', 'Waiting', 1));
-  if (marker != null) mark(marker, pinned);
+  if (marker != null) mark(marker, pinned); else drawn();
 }
 function activeAt(t) {
   const near = 1.5 / geo.perSec;
@@ -476,24 +479,35 @@ function place(tip, x, y) {
 }
 function hideTip() { $('tip').hidden = true; pinned = false; if (geo) geo.line.setAttribute('visibility', 'hidden'); }
 function setUpChart() {
-  const box = $('chart'); let down = null;
+  const box = $('chart'); let down = null, mouse = null, last = '', moved = false;
+  // The chart appears with the first figures, perhaps under a mouse that already rests there.
+  // Browsers also report a move when only the page under a resting mouse changed: that is no move.
+  document.addEventListener('pointermove', e => {
+    const at = `${e.clientX} ${e.clientY}`;
+    moved = at !== last; last = at;
+    if (moved) mouse = e.pointerType === 'mouse' ? [e.clientX, e.clientY] : null;
+  }, true);
+  drawn = () => { if (mouse && marker == null && !pinned && !down && !openRun && box.contains(document.elementFromPoint(...mouse))) point(...mouse); };
+  const point = (x, y) => {
+    const r = box.getBoundingClientRect(), px = x - r.left;
+    if (px < geo.L - 4) return;
+    mark(geo.t(px), false, y + 14);
+    box.style.cursor = hit(px, y - r.top, 0) ? 'pointer' : '';
+  };
   const pos = e => { const r = box.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
   const hit = (px, py, slack) => geo.bars.filter(b => px >= b.x0 - slack && px <= b.x1 + slack && py >= b.y0 - slack && py <= b.y1 + slack)
     .sort((p, q) => Math.abs((p.y0 + p.y1) / 2 - py) - Math.abs((q.y0 + q.y1) / 2 - py) || Math.abs((p.x0 + p.x1) / 2 - px) - Math.abs((q.x0 + q.x1) / 2 - px))[0];
   box.addEventListener('pointerdown', e => { if (e.button || !geo) return; const [px, py] = pos(e); down = { px, py, id: e.pointerId, moved: false }; });
   box.addEventListener('pointermove', e => {
     if (!geo) return;
-    const [px, py] = pos(e);
+    const [px] = pos(e);
     if (down) {
       if (Math.abs(px - down.px) > 6 && !down.moved) { down.moved = true; box.setPointerCapture(down.id); hideTip(); marker = null; }
       if (down.moved) {
         const p = geo.x(geo.t(px)), q = geo.x(geo.t(down.px));
         geo.sel.setAttribute('x', Math.min(p, q)); geo.sel.setAttribute('width', Math.abs(p - q)); geo.sel.setAttribute('visibility', 'visible');
       }
-    } else if (e.pointerType === 'mouse' && !pinned && px >= geo.L - 4) {
-      mark(geo.t(px), false, e.clientY + 14);
-      box.style.cursor = hit(px, py, 0) ? 'pointer' : '';
-    }
+    } else if (moved && mouse && !pinned) point(...mouse);
   });
   box.addEventListener('pointerup', e => {
     if (!down || !geo) return;
@@ -524,12 +538,12 @@ function setUpChart() {
   });
   document.addEventListener('keydown', e => {
     if (e.key !== 'Escape' || $('run').open) return;
-    if (!$('tip').hidden) { marker = null; hideTip(); box.contains(document.activeElement) || $('tip').contains(document.activeElement) || box.focus(); }
+    if (!$('tip').hidden) { mouse = marker = null; hideTip(); box.contains(document.activeElement) || $('tip').contains(document.activeElement) || box.focus(); }
     else if (view) setView(null);
   });
   document.addEventListener('pointerdown', e => { if (pinned && !box.contains(e.target) && !$('tip').contains(e.target)) { marker = null; hideTip(); } });
   new ResizeObserver(() => rep && renderChart()).observe(box);
-  addEventListener('scroll', () => { if (!$('tip').hidden) { marker = null; hideTip(); } }, { passive: true });
+  addEventListener('scroll', () => { mouse = null; if (!$('tip').hidden) { marker = null; hideTip(); } }, { passive: true });
 }
 
 // ---- 3. who uses it ----
@@ -538,12 +552,12 @@ function renderWho() {
   for (const r of during(runs, a, b)) { if (!by.has(r.project)) by.set(r.project, []); by.get(r.project).push(r); }
   const rows = [...by].map(([name, list]) => {
     const keel = union(list.filter(r => r.source === 'keel'), a, b), ci = union(list.filter(r => r.source === 'ci'), a, b);
-    return { name, n: list.length, keel, ci, all: union(list, a, b), added: sum(list.map(r => clip(r, a, b))) };
+    return { name, n: list.filter(r => r.asked >= a).length, keel, ci, all: union(list, a, b), added: sum(list.map(r => clip(r, a, b))) };
   }).sort((p, q) => q.all - p.all || q.n - p.n), most = Math.max(1, ...rows.map(r => r.keel + r.ci));
   if (!rows.length) return put('who', h('p', { class: 'meta' }, 'No runs in this time.'));
   put('who', h('div', { class: 'rows' }, rows.map(r => h('button', { class: 'use', 'aria-pressed': project === r.name, tip: `CI jobs ${hrs(r.ci)}, Keel runs ${hrs(r.keel)}. All its runs added up: ${hrs(r.added)}.`, style: { textDecoration: 'none', cursor: 'pointer' }, on: { click: () => setProject(r.name) } },
     h('b', {}, r.name), h('span', { class: 'track' }, r.keel > 0 && h('i', { style: { width: r.keel / most * 100 + '%' } }), r.ci > 0 && h('i', { class: 'ci', style: { width: r.ci / most * 100 + '%' } })),
-    h('span', { class: 'v' }, hrs(r.all), ' ', h('small', {}, count(r.n, 'run')))))),
+    h('span', { class: 'v' }, hrs(r.all), ' ', h('small', {}, r.n ? count(r.n, 'run') : 'begun before'))))),
     h('div', { class: 'legend' }, h('span', {}, h('i', { class: 'b', style: { background: 'var(--ok)' } }), 'Keel runs'), h('span', {}, h('i', { class: 'b', style: { background: 'var(--ci)' } }), 'CI jobs')));
 }
 
@@ -593,7 +607,7 @@ function renderHeat() {
 
 // ---- 6. what is lost ----
 function renderLost() {
-  const [a, b] = span(), list = during(mine(), a, b), bad = list.filter(r => ['failed', 'timeout', 'refused', 'stopped'].includes(r.result)), out = [];
+  const [a, b] = span(), list = during(mine(), a, b).filter(r => r.asked >= a), bad = list.filter(r => ['failed', 'timeout', 'refused', 'stopped'].includes(r.result)), out = [];
   const lost = sum(bad.map(r => clip(r, a, b))), whole = sum(list.map(r => clip(r, a, b)));
   const groups = new Map();
   for (const r of bad) { const k = r.project + '|' + title(r) + '|' + r.result, g = groups.get(k) || { r, n: 0, t: 0 }; g.n++; g.t += clip(r, a, b); if (r.asked >= g.r.asked) g.r = r; groups.set(k, g); }
@@ -614,7 +628,7 @@ function renderBatch() {
   if (!b) return;
   const hosts = b.hosts || [];
   box.replaceChildren(h('div', { class: 'head' }, h('h2', {}, 'Batch servers'), h('span', { class: 'meta' }, 'Booked elsewhere, shown here for a look')),
-    hosts.length ? h('div', { class: 'rows' }, hosts.map(x => h('div', { class: 'line' }, h('span', { class: 't' }, h('b', {}, x.name), h('br'), h('small', {}, x.state === 'unknown' ? 'State unknown' : (x.state === 'open' ? 'Takes jobs' : 'Takes no new jobs now') + (x.jobs_running != null ? `, ${x.jobs_running} running` : '') + (x.jobs_waiting ? `, ${x.jobs_waiting} waiting` : ''))),
+    hosts.length ? h('div', { class: 'rows' }, hosts.map(x => h('div', { class: 'line' }, h('span', { class: 't' }, h('b', {}, x.name), h('br'), h('small', {}, x.state === 'unknown' ? 'State unknown' : (x.state === 'open' ? 'Takes jobs' : 'Takes no new jobs now' + (x.reason ? ': ' + x.reason : '')) + (x.jobs_running != null ? `, ${x.jobs_running} running` : '') + (x.jobs_waiting ? `, ${x.jobs_waiting} waiting` : ''))),
       h('span', { class: 'v' }, x.cpus_total != null && x.cpus_used != null ? `${Math.max(0, Math.round(x.cpus_total - x.cpus_used))} of ${Math.round(x.cpus_total)} processors free` : '', h('br'), h('small', {}, x.mem_total_gb != null && x.mem_used_gb != null ? `${Math.max(0, Math.round(x.mem_total_gb - x.mem_used_gb))} of ${gb(x.mem_total_gb)} memory free` : '')))))
       : h('p', { class: 'meta' }, 'Their state is unknown at the moment.'));
 }

@@ -40,9 +40,12 @@ fn parse(v: &Value) -> BatchView {
 fn hosts_are_shown_as_sent_and_missing_values_stay_missing() {
     let mut partial = host("netcup", NOW);
     partial["state"] = json!("closed");
+    partial["reason"] = json!("kept free until 18:45");
     partial["cpus_used"] = Value::Null;
     partial.as_object_mut().unwrap().remove("jobs_waiting");
-    let got = parse(&view(NOW, vec![host("hetzner2", NOW), partial]));
+    let mut open = host("hetzner2", NOW);
+    open["reason"] = json!("not of an open host");
+    let got = parse(&view(NOW, vec![open, partial]));
     assert!(got.ok);
     assert_eq!(got.age_secs, Some(10));
     let (a, b) = (&got.hosts[0], &got.hosts[1]);
@@ -55,6 +58,8 @@ fn hosts_are_shown_as_sent_and_missing_values_stay_missing() {
     assert_eq!(a.age_secs, Some(20));
     assert_eq!(b.state, BatchHostState::Closed);
     assert_eq!((b.cpus_used, b.jobs_waiting), (None, None));
+    assert_eq!(a.reason, None);
+    assert_eq!(b.reason.as_deref(), Some("kept free until 18:45"));
     assert_eq!(b.cpus_total, Some(12.0));
 }
 
