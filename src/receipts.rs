@@ -725,7 +725,6 @@ fn view(path: &Path, uid: u32, mut receipt: Receipt) -> Result<ReceiptView, Stri
     })
 }
 
-/// Read-only: this account's receipts that fit the filter, newest first.
 /// Counts of the attached runs of the last 7 days, without any run's details.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WeekSummary {
@@ -736,12 +735,12 @@ pub struct WeekSummary {
     /// The receipts cover all 7 days.
     pub full_week: bool,
     pub runs: usize,
-    /// Runs that waited longer than `LONG_WAIT_SECS` for their lease.
+    /// Runs that waited longer than `LONG_WAIT_SECS`, whether they got their lease or not.
     pub long_waits: usize,
     pub longest_wait_secs: i64,
     /// Runs the queue refused, or that reached their queue timeout.
     pub refused: usize,
-    /// Damaged receipts, not counted above.
+    /// Damaged receipts, also those with an unusable time, not counted above.
     pub unreadable: usize,
 }
 
@@ -754,11 +753,18 @@ pub fn week(cfg: &KeelConfig, now: DateTime<Utc>) -> Result<WeekSummary, String>
     let dir = cfg.effective_lock_dir().join(RECEIPTS_DIR);
     let since = (now - chrono::TimeDelta::days(7)).timestamp_millis();
     let files = list(&dir, uid)?;
+    // Everything up to `pruned_through` may be gone, so a receipt that survived from that time is
+    // not counted; without pruning, the oldest receipt is the start of the records.
+    let pruned = pruned_through(&dir, uid)?;
+    let start = pruned.or(files.last().map(|(ms, _)| *ms));
     let mut sum = WeekSummary {
         readable: true,
+        full_week: start.is_some_and(|ms| ms <= since),
+        from_epoch: start.map(|ms| ms.max(since) / 1000),
         ..WeekSummary::default()
     };
-    for (_, path) in files.iter().take_while(|(ms, _)| *ms >= since) {
+    let counted = |ms: i64| ms >= since && pruned.is_none_or(|p| ms > p);
+    for (_, path) in files.iter().take_while(|(ms, _)| counted(*ms)) {
         let receipt = match read(path, uid) {
             Ok(receipt) => receipt,
             Err(_) => {
@@ -767,33 +773,34 @@ pub fn week(cfg: &KeelConfig, now: DateTime<Utc>) -> Result<WeekSummary, String>
                 continue;
             }
         };
-        sum.runs += 1;
-        match (&receipt.grant, &receipt.end) {
-            (Some(grant), _) => {
-                let wait = DateTime::parse_from_rfc3339(&grant.granted_at)
-                    .ok()
-                    .zip(DateTime::parse_from_rfc3339(&receipt.requested_at).ok())
-                    .map_or(0, |(granted, asked)| (granted - asked).num_seconds());
-                sum.long_waits += usize::from(wait > LONG_WAIT_SECS);
-                sum.longest_wait_secs = sum.longest_wait_secs.max(wait);
-            }
-            (None, Some(end)) => {
-                sum.refused += usize::from(matches!(
-                    end.reason,
-                    EndReason::QueueTimeout | EndReason::QueueError
-                ));
-            }
-            (None, None) => {}
+        let waited_until = match (&receipt.grant, &receipt.end) {
+            (Some(grant), _) => Some(&grant.granted_at),
+            (None, Some(end)) => Some(&end.closed_at),
+            // Still waiting, or its supervisor died: nobody recorded an end of the wait.
+            (None, None) => None,
+        };
+        if let Some(until) = waited_until {
+            let time = |s: &str| DateTime::parse_from_rfc3339(s).ok();
+            let Some((until, asked)) = time(until).zip(time(&receipt.requested_at)) else {
+                sum.unreadable += 1;
+                continue;
+            };
+            let wait = (until - asked).num_seconds();
+            sum.long_waits += usize::from(wait > LONG_WAIT_SECS);
+            sum.longest_wait_secs = sum.longest_wait_secs.max(wait);
         }
+        sum.runs += 1;
+        sum.refused += usize::from(
+            receipt.grant.is_none()
+                && receipt.end.is_some_and(|end| {
+                    matches!(end.reason, EndReason::QueueTimeout | EndReason::QueueError)
+                }),
+        );
     }
-    // Everything up to `pruned_through` may be gone; without pruning, the oldest receipt is the
-    // start of the records.
-    let start = pruned_through(&dir, uid)?.or(files.last().map(|(ms, _)| *ms));
-    sum.full_week = start.is_some_and(|ms| ms <= since);
-    sum.from_epoch = start.map(|ms| ms.max(since) / 1000);
     Ok(sum)
 }
 
+/// Read-only: this account's receipts that fit the filter, newest first.
 pub fn find(cfg: &KeelConfig, filter: &Filter, limit: usize) -> Result<ReceiptReport, String> {
     let lease_id = filter.lease_id.as_deref();
     if let Some(id) = lease_id.filter(|id| !is_valid_lease_id(id)) {

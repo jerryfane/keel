@@ -1280,7 +1280,7 @@ fn external_work_now(
         if live.external_manual_busy {
             return (true, live.external_manual_reason);
         }
-        if !live.reachable || live.gpu_util_pct.is_none() {
+        if live.gpu_util_pct.is_none() || live.metal_alloc_gb.is_none() {
             return (true, sampled_reason.map(str::to_owned));
         }
     }

@@ -195,8 +195,12 @@ mod tests {
             .unwrap();
         let mut guard = KeyGuard::acquire(&cfg, &key, original, true, false).unwrap();
         guard.record_child(child.id()).unwrap();
-        drop(guard);
-        drop(KeyGuard::acquire(&cfg, &key, original, true, true).unwrap());
+        // Parallel tests fork constantly, and a sibling between fork and exec shares every open
+        // lock: unlock instead of only closing, or the next acquire can find the key busy.
+        let free =
+            |g: KeyGuard| assert_eq!(unsafe { libc::flock(g.file.as_raw_fd(), libc::LOCK_UN) }, 0);
+        free(guard);
+        free(KeyGuard::acquire(&cfg, &key, original, true, true).unwrap());
         let denied = KeyGuard::acquire(&cfg, &key, retry, false, false).err();
         child.kill().unwrap();
         child.wait().unwrap();

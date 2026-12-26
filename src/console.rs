@@ -847,10 +847,10 @@ fn render_batch_host(out: &mut String, host: &BatchHostView) {
     );
     if host.state == BatchHostState::Unknown {
         let seen = host.age_secs.map_or_else(
-            || "never".into(),
-            |age| format!("{} ago", format_age_short(age)),
+            || "no usable reading".into(),
+            |age| format!("last seen {} ago", format_age_short(age)),
         );
-        w!(out, r#"<span class="muted">last seen {seen}</span>"#);
+        w!(out, r#"<span class="muted">{seen}</span>"#);
     } else {
         w!(
             out,
@@ -892,7 +892,8 @@ fn render_batch_section(out: &mut String, batch: &BatchView) {
     );
 }
 
-/// One line about this account's runs of the last 7 days.
+/// One line about this account's `keel run` calls of the last 7 days. Jobs from `keel enqueue`
+/// leave no receipt, so the line says which runs it means.
 fn render_week_line(out: &mut String, week: &WeekSummary) {
     let label = match week
         .from_epoch
@@ -904,10 +905,10 @@ fn render_week_line(out: &mut String, week: &WeekSummary) {
     let text = if !week.readable {
         "run records unknown".to_string()
     } else if week.runs == 0 && week.unreadable == 0 {
-        "no runs recorded".to_string()
+        "no direct runs recorded (queued jobs are not counted)".to_string()
     } else {
         let mut text = format!(
-            "{} run{} · {} waited over a minute",
+            "{} direct run{} · {} waited over a minute",
             week.runs,
             if week.runs == 1 { "" } else { "s" },
             week.long_waits
@@ -1422,6 +1423,7 @@ small{font-size:.6em;font-weight:600;color:var(--fg-2)}
 @media(min-width:860px){.kpis{grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}.grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
 .card{background:var(--surface);border:1px solid var(--border);border-radius:var(--r);padding:14px 15px;min-width:0}
 .card-hd{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;margin-bottom:12px}
+.card-hd{flex-wrap:wrap}.card-hd>div{flex:1 1 55%;min-width:0}.card-hd .pill{white-space:normal}
 .card-name{font-size:15px;font-weight:650;letter-spacing:-.01em;word-break:break-word}
 .card-sub{font-size:12px;color:var(--muted);margin-top:1px;word-break:break-word}
 .tag{display:inline-block;font-family:var(--mono);font-size:10.5px;font-weight:700;letter-spacing:.06em;padding:1px 6px;border-radius:5px;background:var(--surface-2);border:1px solid var(--border-2);color:var(--fg-2);vertical-align:1px}

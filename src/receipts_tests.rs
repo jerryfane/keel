@@ -66,6 +66,7 @@ fn week_counts_waits_and_refusals_and_says_how_far_back_the_records_go() {
     let dir = tmp.path().join(RECEIPTS_DIR);
     fs::create_dir_all(&dir).unwrap();
     let mut n = 0u64;
+    // A run without a grant is closed 70 s after its request.
     let mut put = |asked: i64, waited_secs: Option<i64>, reason: Option<EndReason>| {
         n += 1;
         let lease = format!("keel-{n:016x}");
@@ -94,7 +95,7 @@ fn week_counts_waits_and_refusals_and_says_how_far_back_the_records_go() {
             leftover_processes: None,
             remote_unverified: false,
             held_ms: None,
-            closed_at: at(asked),
+            closed_at: at(asked + 70_000),
         });
         fs::write(
             dir.join(format!("{lease}.{run_id}.json")),
@@ -122,7 +123,8 @@ fn week_counts_waits_and_refusals_and_says_how_far_back_the_records_go() {
         from_epoch: Some(first / 1000),
         full_week: false,
         runs: 8,
-        long_waits: 2,
+        // Two granted ones, and the three that gave up after 70 s.
+        long_waits: 5,
         longest_wait_secs: 937,
         refused: 2,
         unreadable: 1,
@@ -133,13 +135,29 @@ fn week_counts_waits_and_refusals_and_says_how_far_back_the_records_go() {
     let pruned = now_ms - 2 * DAY;
     fs::write(pruned_path(&dir, uid), pruned.to_string()).unwrap();
     want.from_epoch = Some(pruned / 1000);
+    want.runs = 7;
     assert_eq!(week(&cfg, now).unwrap(), want);
+    want.runs = 8;
     fs::remove_file(pruned_path(&dir, uid)).unwrap();
 
     // An older run is not counted, but proves that the records cover the week.
     put(now_ms - 8 * DAY, Some(5_000), None);
     want.from_epoch = Some((now_ms - 7 * DAY) / 1000);
     want.full_week = true;
+    assert_eq!(week(&cfg, now).unwrap(), want);
+
+    // A damaged time is a damaged record, not a wait of 0 seconds.
+    let granted = fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            fs::read_to_string(path).is_ok_and(|raw| raw.contains(&at(now_ms - DAY + 60_000)))
+        })
+        .unwrap();
+    let raw = fs::read_to_string(&granted).unwrap();
+    fs::write(&granted, raw.replace(&at(now_ms - DAY + 60_000), "")).unwrap();
+    want.runs -= 1;
+    want.unreadable += 1;
     assert_eq!(week(&cfg, now).unwrap(), want);
 
     fs::write(pruned_path(&dir, uid), "broken").unwrap();

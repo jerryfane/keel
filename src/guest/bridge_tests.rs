@@ -72,7 +72,9 @@ fn real_keel_flock_and_ram_lease_lost_bridge_fences_all_until_exact_receipt() {
     assert_eq!(rows[0].priority, "P2");
     assert_eq!(rows[0].targets, [TEST_TARGET]);
     assert_eq!(rows[0].gpu_mode, GpuMode::Exclusive);
-    drop(lock);
+    // Not only closed: a test forking in parallel shares the lock until its exec.
+    use std::os::fd::AsRawFd;
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) }, 0);
     let grant = controller.poll(&cfg, offer(&job)).unwrap().grant.unwrap();
     assert!(grant.accepts(&job, now(), TEST_OWNER, TEST_TARGET));
     assert_eq!(
