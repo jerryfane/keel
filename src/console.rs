@@ -842,8 +842,11 @@ fn render_batch_host(out: &mut String, host: &BatchHostView) {
     };
     w!(
         out,
-        r#"<div class="q-row"><div class="q-left"><strong>{}</strong><span class="muted"><i class="dot {dot}"></i> {state}</span></div><div class="q-right num">"#,
-        esc(&host.name)
+        r#"<div class="q-row"><div class="q-left"><strong>{}</strong><span class="muted"><i class="dot {dot}"></i> {state}{}</span></div><div class="q-right num">"#,
+        esc(&host.name),
+        host.reason
+            .as_deref()
+            .map_or_else(String::new, |r| format!(": {}", esc(r)))
     );
     if host.state == BatchHostState::Unknown {
         let seen = host.age_secs.map_or_else(
