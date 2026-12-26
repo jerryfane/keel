@@ -10,6 +10,7 @@
 
 use crate::config::{KeelConfig, Priority};
 use crate::lease_holders::LeaseHolders;
+use crate::macserve_view::parse_rfc3339_epoch;
 use crate::memory::locked_file;
 use crate::queue::{ensure_subdir, is_valid_lease_id};
 use crate::scheduler::GpuMode;
@@ -19,21 +20,22 @@ use crate::telemetry::{
 use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 pub const RECEIPTS_DIR: &str = "receipts";
 pub const RECEIPT_SCHEMA: &str = "keel.attached-run-receipt/1";
 /// Receipts older than this are deleted when the same account starts another attached run.
-pub const RETENTION_MS: i64 = 30 * 86_400_000;
+pub const RETENTION_MS: i64 = 62 * 86_400_000;
 /// At most this many receipts are kept per account; the oldest go first.
-pub const MAX_RECEIPTS: usize = 2_000;
+pub const MAX_RECEIPTS: usize = 10_000;
 
 const MAX_RECEIPT_BYTES: u64 = 64 * 1024;
 const MAX_DETAIL_CHARS: usize = 500;
@@ -74,6 +76,77 @@ pub enum EndReason {
     PauseWindowClosed,
     /// The operating system could not report on the command.
     WaitError,
+}
+
+/// What kept a run from its lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitCause {
+    /// Another run had the GPU, or was ahead in the queue.
+    AnotherRun,
+    /// Work on the GPU that Keel does not know.
+    OutsideWork,
+    /// Not enough free memory, or memory not measured.
+    Memory,
+    PauseWindow,
+    /// The GPU was too warm.
+    Heat,
+    /// The machine could not be reached or is fenced.
+    Machine,
+}
+
+impl WaitCause {
+    /// From the text the queue prints while it waits; `None` for one it does not know.
+    pub fn of(reason: &str) -> Option<Self> {
+        let has = |parts: &[&str]| parts.iter().any(|p| reason.contains(p));
+        if has(&["GPU lock", "queued behind"]) {
+            Some(Self::AnotherRun)
+        } else if has(&["external/manual"]) {
+            Some(Self::OutsideWork)
+        } else if has(&["pause window", "pause-window", "pause_window"]) {
+            Some(Self::PauseWindow)
+        } else if has(&["thermal hold"]) {
+            Some(Self::Heat)
+        } else if has(&["unreachable", "fenced"]) {
+            Some(Self::Machine)
+        } else if has(&["RAM", "memory"]) {
+            Some(Self::Memory)
+        } else {
+            None
+        }
+    }
+}
+
+/// How long a waiting run was held by each cause.
+#[derive(Default)]
+pub(crate) struct WaitLog {
+    now: Option<(WaitCause, Instant)>,
+    held: Vec<(WaitCause, Duration)>,
+}
+
+impl WaitLog {
+    pub fn held_by(&mut self, reason: &str) {
+        let at = Instant::now();
+        self.settle(at);
+        self.now = WaitCause::of(reason).map(|cause| (cause, at));
+    }
+
+    fn settle(&mut self, at: Instant) {
+        let Some((cause, since)) = self.now.take() else {
+            return;
+        };
+        let time = at.duration_since(since);
+        match self.held.iter_mut().find(|(c, _)| *c == cause) {
+            Some((_, total)) => *total += time,
+            None => self.held.push((cause, time)),
+        }
+    }
+
+    /// The cause that held the run longest.
+    pub fn longest(&mut self) -> Option<WaitCause> {
+        self.settle(Instant::now());
+        self.held.iter().max_by_key(|(_, t)| *t).map(|(c, _)| *c)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -171,6 +244,10 @@ pub struct Receipt {
     /// `requested_at + queue_timeout_secs`; null when the wait has no limit. Not a lease expiry.
     pub queue_deadline_at: Option<String>,
     pub request: Request,
+    /// What the run waited for longest; absent when it did not wait, when the reason was not
+    /// known, and in receipts of older versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waited_for: Option<WaitCause>,
     pub grant: Option<Grant>,
     pub supervisor: ProcessRef,
     pub command: Option<ProcessRef>,
@@ -390,6 +467,7 @@ impl ReceiptWriter {
                 requested_at: stamp(now),
                 queue_deadline_at: after(now, new.request.queue_timeout_secs),
                 request: new.request,
+                waited_for: None,
                 grant: None,
                 supervisor: ProcessRef::of(pid),
                 command: None,
@@ -419,6 +497,11 @@ impl ReceiptWriter {
                 self.receipt.lease_id
             );
         }
+    }
+
+    /// Saved with the grant or the end that follows.
+    pub fn waited_for(&mut self, cause: Option<WaitCause>) {
+        self.receipt.waited_for = cause;
     }
 
     /// The lease was just acquired. Written before the command starts.
@@ -803,6 +886,82 @@ pub fn week(cfg: &KeelConfig, now: DateTime<Utc>) -> Result<WeekSummary, String>
         );
     }
     Ok(sum)
+}
+
+/// Runs of this account and whether each still runs or waits.
+pub(crate) struct Since {
+    pub receipts: Vec<(Arc<Receipt>, bool)>,
+    /// Start of the time the receipts cover; `None` without any receipt.
+    pub from: Option<i64>,
+    pub unreadable: usize,
+}
+
+type ClosedReceipts = Mutex<HashMap<PathBuf, Arc<Receipt>>>;
+static CLOSED: LazyLock<ClosedReceipts> = LazyLock::new(Default::default);
+
+/// A receipt file; closed ones never change and are read only once.
+fn read_once(path: &Path, uid: u32) -> Result<Arc<Receipt>, String> {
+    if let Some(known) = CLOSED.lock().ok().and_then(|c| c.get(path).cloned()) {
+        return Ok(known);
+    }
+    let receipt = Arc::new(read(path, uid)?);
+    if receipt.state == ReceiptState::Closed {
+        if let Ok(mut closed) = CLOSED.lock() {
+            closed.insert(path.to_path_buf(), Arc::clone(&receipt));
+        }
+    }
+    Ok(receipt)
+}
+
+/// Runs that were asked for since `epoch`, ended after it, or still go on.
+pub(crate) fn since(cfg: &KeelConfig, epoch: i64) -> Result<Since, String> {
+    select(cfg, |asked, r, alive| {
+        asked >= epoch * 1000
+            || alive
+            || r.end.as_ref().is_some_and(|e| {
+                let at = e.released_at.as_ref().unwrap_or(&e.closed_at);
+                parse_rfc3339_epoch(at).is_some_and(|t| t >= epoch)
+            })
+    })
+}
+
+/// The receipts `keep` wants, by time asked for (epoch milliseconds), content and liveness.
+fn select(cfg: &KeelConfig, keep: impl Fn(i64, &Receipt, bool) -> bool) -> Result<Since, String> {
+    let uid = unsafe { libc::getuid() };
+    let dir = cfg.effective_lock_dir().join(RECEIPTS_DIR);
+    let files = list(&dir, uid)?;
+    let pruned = pruned_through(&dir, uid)?;
+    let mut out = Since {
+        receipts: Vec::new(),
+        from: pruned
+            .or(files.last().map(|(ms, _)| *ms))
+            .map(|ms| ms / 1000),
+        unreadable: 0,
+    };
+    for (asked, path) in &files {
+        match read_once(path, uid) {
+            Ok(r) => {
+                let alive =
+                    r.state != ReceiptState::Closed && probe(&r.supervisor) != Liveness::Gone;
+                if keep(*asked, &r, alive) {
+                    out.receipts.push((r, alive));
+                }
+            }
+            Err(_) => out.unreadable += usize::from(path.exists()),
+        }
+    }
+    if let Ok(mut closed) = CLOSED.lock() {
+        if closed.len() > files.len() {
+            closed.retain(|path, _| path.exists());
+        }
+    }
+    Ok(out)
+}
+
+/// Runs that go on or wait now, newest first.
+pub(crate) fn open(cfg: &KeelConfig) -> Vec<Arc<Receipt>> {
+    let found = select(cfg, |_, _, alive| alive).map_or(Vec::new(), |s| s.receipts);
+    found.into_iter().map(|(r, _)| r).collect()
 }
 
 /// Read-only: this account's receipts that fit the filter, newest first.

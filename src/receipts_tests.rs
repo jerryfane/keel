@@ -25,6 +25,7 @@ fn sample(lease_id: &str, run_id: &str, state: ReceiptState, supervisor: Process
             max_secs: 0,
             queue_timeout_secs: 0,
         },
+        waited_for: None,
         grant: None,
         supervisor,
         command: None,

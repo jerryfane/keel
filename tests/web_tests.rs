@@ -257,7 +257,7 @@ async fn web_get_root_head_and_health_with_security_headers_and_zero_external_ur
         .request(
             Request::builder()
                 .method(Method::GET)
-                .uri(format!("http://{addr}/"))
+                .uri(format!("http://{addr}/console"))
                 .body(Full::new(Bytes::new()))
                 .unwrap(),
         )
@@ -290,7 +290,7 @@ async fn web_get_root_head_and_health_with_security_headers_and_zero_external_ur
         .request(
             Request::builder()
                 .method(Method::HEAD)
-                .uri(format!("http://{addr}/"))
+                .uri(format!("http://{addr}/console"))
                 .body(Full::new(Bytes::new()))
                 .unwrap(),
         )
@@ -665,7 +665,7 @@ async fn web_console_is_rendered_server_side_from_state_queue_and_history() {
     let srv = start_web_server(Arc::new(cfg), "127.0.0.1:0", false)
         .await
         .unwrap();
-    let html = get_text(srv.bound_addr, "/?hours=6").await;
+    let html = get_text(srv.bound_addr, "/console?hours=6").await;
     assert!(html.starts_with("<!DOCTYPE html>") && html.contains("Keel Fleet Console"));
     assert!(html.contains("box-alpha") && html.contains("box-beta"));
     assert!(html.contains(r#"<a href="?hours=6" class="on">6h</a>"#));

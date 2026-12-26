@@ -252,6 +252,10 @@ pub fn open_keel_db(db_path: &Path, lock_group: Option<&str>) -> Result<Connecti
                 idle_model_ram_gb REAL NOT NULL DEFAULT 0.0
             );
             CREATE INDEX IF NOT EXISTS idx_telemetry_ts_node ON telemetry_samples (ts_epoch, node);
+            CREATE TABLE IF NOT EXISTS cpu_samples (
+                ts_epoch INTEGER NOT NULL, node TEXT NOT NULL, cpu_pct REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_cpu_ts_node ON cpu_samples (ts_epoch, node);
             CREATE TABLE IF NOT EXISTS service_counters (
                 ts_epoch INTEGER NOT NULL, service TEXT NOT NULL, healthy INTEGER NOT NULL,
                 gen_tokens_total INTEGER, prompt_tokens_total INTEGER, cached_tokens_total INTEGER
@@ -2320,15 +2324,14 @@ pub fn record_and_score(
             .map_err(|e| format!("insert counters: {e}"))?;
         }
     }
-    let cutoff = ts - 30 * 86_400;
-    let _ = conn.execute(
-        "DELETE FROM telemetry_samples WHERE ts_epoch < ?1",
-        params![cutoff],
-    );
-    let _ = conn.execute(
-        "DELETE FROM service_counters WHERE ts_epoch < ?1",
-        params![cutoff],
-    );
+    // Two months, so that the last 30 days can be compared with the 30 before.
+    let cutoff = ts - crate::receipts::RETENTION_MS / 1000;
+    for table in ["telemetry_samples", "service_counters", "cpu_samples"] {
+        let _ = conn.execute(
+            &format!("DELETE FROM {table} WHERE ts_epoch < ?1"),
+            params![cutoff],
+        );
+    }
     state.worth_it_24h = compute_worth_it_24h(conn, ts)?;
     Ok(())
 }
@@ -2765,6 +2768,15 @@ pub async fn collect_once(cfg: &KeelConfig, persist: bool) -> Result<KeelState, 
         ensure_state_dir(&cfg.state_dir, cfg.lock_group.as_deref())?;
         let conn = open_keel_db(&cfg.db_path(), cfg.lock_group.as_deref())?;
         record_and_score(&conn, cfg, &mut state)?;
+        if let Some(node) = cfg.nodes.iter().find(|n| n.ssh_host.is_none()) {
+            if let Some(pct) = crate::cpu::load_since_last_call() {
+                conn.execute(
+                    "INSERT INTO cpu_samples (ts_epoch,node,cpu_pct) VALUES (?1,?2,?3)",
+                    params![state.timestamp_epoch, node.name, pct],
+                )
+                .map_err(|e| format!("insert cpu sample: {e}"))?;
+            }
+        }
         let json = serde_json::to_string_pretty(&state).map_err(|e| format!("state.json: {e}"))?;
         atomic_write(&cfg.state_json_path(), json.as_bytes(), 0o644)?;
         atomic_write(

@@ -1,0 +1,711 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="dark light">
+<title>Keel</title>
+<style>
+:root{--bg:#0d1016;--card:#141922;--line:#262d3a;--ink:#f1f4f8;--ink-2:#a4afbf;--ink-3:#7f8b9d;--hover:#1b222e;
+--gpu:#5aa9f8;--cpu:#eab04c;--ram:#a68bf0;--ok:#4c8fdc;--bad:#ef6b5f;--stop:#77839a;--wait:#59647a;--ci:#2fae9b;--heat:90,169,248}
+@media (prefers-color-scheme:light){:root{--bg:#f5f6f8;--card:#fff;--line:#dde1e8;--ink:#151a22;--ink-2:#4d596b;--ink-3:#697589;--hover:#eef1f5;
+--gpu:#1f74cf;--cpu:#b0740a;--ram:#7751d3;--ok:#3a7fd0;--bad:#cf3f33;--stop:#8590a3;--wait:#b3bccb;--ci:#138775;--heat:31,116,207}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;font-variant-numeric:tabular-nums;-webkit-text-size-adjust:100%}
+main{max-width:1280px;margin:0 auto;padding:calc(18px + env(safe-area-inset-top)) max(20px,env(safe-area-inset-right)) calc(40px + env(safe-area-inset-bottom)) max(20px,env(safe-area-inset-left))}
+button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer;text-align:inherit}
+:focus-visible{outline:2px solid var(--gpu);outline-offset:2px;border-radius:6px}
+h1,h2,p{margin:0}
+.top{display:flex;flex-wrap:wrap;align-items:center;gap:10px 18px;margin-bottom:22px}
+.brand{font-weight:650;letter-spacing:.01em}
+.live{color:var(--ink-3);font-size:13px}
+.grow{flex:1}
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:9px;padding:2px;background:var(--card)}
+.seg button{min-width:52px;min-height:34px;padding:0 12px;border-radius:7px;color:var(--ink-2);text-align:center}
+.seg button[aria-pressed=true]{background:var(--ink);color:var(--card);font-weight:600}
+.pill{display:inline-flex;align-items:center;gap:8px;min-height:36px;padding:0 13px;border:1px solid var(--line);border-radius:18px;background:var(--card)}
+.pill:hover,.btn:hover{background:var(--hover)}
+.btn{min-height:34px;padding:0 12px;border:1px solid var(--line);border-radius:8px}
+h1{font-size:clamp(25px,4.4vw,38px);line-height:1.16;font-weight:680;letter-spacing:-.018em;max-width:26ch;text-wrap:balance}
+.sub{color:var(--ink-2);margin-top:8px;max-width:75ch}
+.facts{display:flex;flex-wrap:wrap;gap:4px 24px;margin-top:12px;color:var(--ink-2)}
+.facts b{color:var(--ink);font-weight:600}
+.nowlist{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,430px),1fr));gap:0 24px;margin-top:12px}
+.nowlist button{display:flex;gap:4px 14px;flex-wrap:wrap;padding:7px 8px;margin:0 -8px;border-radius:8px;min-height:36px;align-items:baseline}
+.nowlist button:hover{background:var(--hover)}
+.nowlist .st{min-width:58px;color:var(--ink-3)}
+.nowlist .r{color:var(--ink-2)}
+.kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin:26px 0 12px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px 18px;min-width:0}
+.k-l{color:var(--ink-2);font-size:14px}
+.k-v{font-size:27px;font-weight:660;letter-spacing:-.015em;margin:3px 0 1px;line-height:1.2}
+.k-n{color:var(--ink-2);font-size:13.5px}
+.two{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-top:12px;align-items:start}
+.col{display:grid;gap:12px;min-width:0}
+.head{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:4px 14px;margin-bottom:12px}
+h2{font-size:17px;font-weight:640}
+.meta{color:var(--ink-3);font-size:13.5px}
+.answer{margin-bottom:14px}
+[data-tip]{text-decoration:underline dotted var(--ink-3) 1px;text-underline-offset:4px;cursor:help}
+.k-l[data-tip],.k-n[data-tip]{text-decoration-color:var(--line)}
+#chart{position:relative;touch-action:pan-y;user-select:none;-webkit-user-select:none;cursor:crosshair}
+#chart svg{display:block;width:100%;overflow:visible}
+#chart text{fill:var(--ink-3);font-size:12px}
+#chart text.p{fill:var(--ink-2);font-size:13px;cursor:pointer}
+#chart text.p:hover{fill:var(--ink)}
+.legend{display:flex;flex-wrap:wrap;gap:4px 16px;color:var(--ink-2);font-size:13px;margin-top:10px}
+.legend i{display:inline-block;width:14px;height:4px;border-radius:2px;margin-right:6px;vertical-align:middle}
+.legend i.b{height:10px;width:10px;border-radius:3px}
+.tip{position:fixed;z-index:20;max-width:min(330px,calc(100vw - 20px));background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 12px;font-size:13.5px;box-shadow:0 8px 28px rgba(0,0,0,.34);pointer-events:none}
+.tip.pin{pointer-events:auto}
+.tip b{font-weight:640}
+.tip .row{display:flex;justify-content:space-between;gap:18px}
+.tip .row span:first-child{color:var(--ink-2)}
+.tip button{display:flex;justify-content:space-between;gap:14px;width:100%;min-height:36px;align-items:center;border-top:1px solid var(--line)}
+.tip.pin button:hover{background:var(--hover)}
+.tip .more{color:var(--ink-3);border-top:1px solid var(--line);padding-top:6px;margin-top:4px}
+.rows{display:flex;flex-direction:column}
+.rows>button,.rows>div{display:grid;gap:3px 12px;padding:8px;margin:0 -8px;border-radius:8px;align-items:center;min-height:44px}
+.rows>button:hover{background:var(--hover)}
+.rows>button[aria-pressed=true]{background:var(--hover)}
+.use{grid-template-columns:minmax(84px,1fr) minmax(60px,2.2fr) auto}
+.use .v{text-align:right;white-space:nowrap}
+.v small,.rows small{color:var(--ink-3);font-size:13px}
+.track{height:10px;border-radius:5px;background:var(--hover);overflow:hidden;display:flex;gap:1px}
+.track i{height:100%;background:var(--ok);min-width:2px}
+.track i.ci{background:var(--ci)}
+.line{grid-template-columns:minmax(0,1fr) auto}
+.line .t{min-width:0;overflow-wrap:anywhere}
+.stats{display:flex;flex-wrap:wrap;gap:12px 30px;margin-bottom:16px}
+.stats b{display:block;font-size:21px;font-weight:650}
+.stats span{color:var(--ink-2);font-size:13.5px}
+.dist{display:grid;grid-template-columns:auto 1fr auto;gap:5px 12px;align-items:center;font-size:13.5px;color:var(--ink-2);margin-bottom:16px}
+.dist i{display:block;height:9px;border-radius:4px;background:var(--ok);min-width:0}
+.h3{font-weight:620;margin:14px 0 4px;font-size:14px}
+.stale .card{opacity:.4;transition:opacity .2s .15s}
+#heat{display:grid;grid-template-columns:34px repeat(24,minmax(0,1fr));gap:2px;font-size:12px;color:var(--ink-3)}
+#heat i{display:block;height:24px;border-radius:3px;border:1px solid var(--line);cursor:default}
+#heat i.none{background:repeating-linear-gradient(135deg,transparent 0 4px,var(--line) 4px 5px)}
+#heat .h{white-space:nowrap}
+dialog{border:1px solid var(--line);border-radius:14px;background:var(--card);color:var(--ink);padding:20px 22px;width:min(440px,calc(100vw - 24px));box-shadow:0 18px 60px rgba(0,0,0,.45)}
+dialog::backdrop{background:rgba(0,0,0,.45)}
+dl{display:grid;grid-template-columns:auto 1fr;gap:7px 18px;margin:14px 0 18px}
+dt{color:var(--ink-2)}dd{margin:0;text-align:right}
+.actions{display:flex;flex-wrap:wrap;gap:8px}
+.foot{color:var(--ink-3);font-size:13px;margin-top:22px;max-width:90ch}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+[hidden]{display:none!important}
+@media (max-width:900px){.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.two{grid-template-columns:minmax(0,1fr)}.col{display:contents}.o2{order:2}.o3{order:3}.o4{order:4}.o5{order:5}}
+@media (max-width:560px){main{padding-left:14px;padding-right:14px}.card{padding:14px}.k-v{font-size:23px}.kpis{gap:8px}.two{gap:8px;margin-top:8px}
+.top .grow{display:none}.seg{width:100%}.seg button{flex:1;min-width:0;min-height:40px}#heat{gap:1px;grid-template-columns:28px repeat(24,minmax(0,1fr))}#heat i{border-radius:2px}
+.use{grid-template-columns:1fr auto}.use .track{grid-column:1/-1;grid-row:2}}
+@media (prefers-reduced-motion:no-preference){.seg button,.pill,.rows>button{transition:background .12s}}
+</style>
+</head>
+<body>
+<div id="app">
+<main>
+<div class="top">
+  <span class="brand" id="brand">Keel</span><span class="live" id="live">Loading</span><span class="grow"></span>
+  <button class="pill" id="filter" hidden></button>
+  <div class="seg" id="ranges" role="group" aria-label="Time range"></div>
+</div>
+<section aria-labelledby="headline">
+  <h1 id="headline">Reading the records</h1>
+  <p class="sub" id="sub"></p>
+  <div class="facts" id="facts"></div>
+  <div class="nowlist" id="nowlist"></div>
+</section>
+<div id="body" hidden>
+<div class="kpis" id="kpis"></div>
+<section class="card">
+  <div class="head"><h2 id="chart-title"></h2><button class="btn" id="unzoom" hidden>Show the whole time</button><span class="meta" id="chart-meta"></span></div>
+  <div id="chart" tabindex="0" role="group" aria-label="Load and runs over time. Left and right move the marker, plus and minus zoom, Enter lists the runs, Escape goes back."></div>
+  <div class="legend" id="legend"></div>
+</section>
+<div class="two">
+  <div class="col">
+    <section class="card"><div class="head"><h2>Who uses it</h2><span class="meta">Choose a project to filter the page</span></div><div id="who"></div></section>
+    <section class="card o3"><div class="head"><h2>When is it quiet?</h2><span class="meta" id="heat-meta"></span></div><p class="answer" id="heat-answer"></p><div id="heat"></div></section>
+    <section class="card o4"><div class="head"><h2>What is lost?</h2></div><div id="lost"></div></section>
+  </div>
+  <div class="col">
+    <section class="card o2"><div class="head"><h2>Does anyone wait?</h2></div><div id="waits"></div></section>
+    <section class="card o5" id="batch" hidden></section>
+  </div>
+</div>
+<p class="foot" id="foot"></p>
+</div>
+<noscript>This page needs JavaScript.</noscript>
+</main>
+<div class="tip" id="tip" role="tooltip" hidden></div>
+<div class="sr" id="say" aria-live="polite"></div>
+<dialog id="run" aria-labelledby="run-title"></dialog>
+</div>
+<script>
+'use strict';
+(() => {
+const ZONE = 'Asia/Dubai', RANGES = [[6, '6 h'], [24, '24 h'], [168, '7 days'], [720, '30 days']];
+const $ = id => document.getElementById(id);
+const DAY = 86400;
+
+// ---- small helpers ----
+function h(tag, props, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (k.startsWith('aria-')) { e.setAttribute(k, v); continue; }
+    if (v == null || v === false) continue;
+    if (k === 'on') for (const [n, f] of Object.entries(v)) e.addEventListener(n, f);
+    else if (k === 'tip') { e.dataset.tip = v; if (!e.matches('button')) e.tabIndex = 0; }
+    else if (k === 'style') Object.assign(e.style, v);
+    else e.setAttribute(k, v === true ? '' : v);
+  }
+  e.append(...kids.flat().filter(k => k != null && k !== false));
+  return e;
+}
+function s(tag, props, text) {
+  const e = document.createElementNS('http://www.w3.org/2000/svg', tag);
+  for (const k in props) e.setAttribute(k, props[k]);
+  if (text != null) e.textContent = text;
+  return e;
+}
+const put = (id, ...kids) => $(id).replaceChildren(...kids.flat().filter(k => k != null && k !== false));
+const fmt = o => { const f = new Intl.DateTimeFormat('en-GB', { timeZone: ZONE, ...o }); return t => f.format(t * 1000); };
+const clock = fmt({ hour: '2-digit', minute: '2-digit' }), clockS = fmt({ hour: '2-digit', minute: '2-digit', second: '2-digit' });
+const dayName = fmt({ weekday: 'short', day: 'numeric', month: 'short' }), dayOnly = fmt({ day: 'numeric', month: 'short' });
+const hourOf = fmt({ hour: '2-digit', hourCycle: 'h23' }), wdOf = fmt({ weekday: 'short' }), isoDay = fmt({ year: 'numeric', month: '2-digit', day: '2-digit' });
+const when = t => (isoDay(t) === isoDay(epoch()) ? '' : dayName(t) + ', ') + clock(t);
+function dur(sec) {
+  sec = Math.max(0, Math.round(sec));
+  if (sec < 60) return sec + ' s';
+  const m = Math.round(sec / 60);
+  if (m < 60) return m + ' min';
+  if (m < 48 * 60) return Math.floor(m / 60) + ' h' + (m % 60 ? ' ' + m % 60 + ' min' : '');
+  const hrs = Math.round(m / 60);
+  return Math.floor(hrs / 24) + ' days' + (hrs % 24 ? ' ' + hrs % 24 + ' h' : '');
+}
+const hrs = sec => sec < 3600 ? dur(sec) : (sec / 3600 < 10 ? (sec / 3600).toFixed(1) : Math.round(sec / 3600)) + ' h';
+const pct = x => x > 0 && x < .01 ? 'under 1 %' : Math.round(x * 100) + ' %';
+const gb = x => Math.round(x) + ' GB';
+const count = (n, one, many) => n + ' ' + (n === 1 ? one : many || one + 's');
+const sum = a => a.reduce((x, y) => x + y, 0);
+const quant = (sorted, q) => sorted.length ? sorted[Math.min(sorted.length - 1, Math.ceil(q * sorted.length) - 1)] : null;
+const words = v => String(v).replace(/[_-]+/g, ' ');
+
+const KINDS = { build: 'Build', simulator_ui_test: 'App test', simulator_script: 'Script test', unit_test: 'Unit test', ios_archive: 'Release build' };
+const RESULTS = { ok: 'finished', failed: 'failed', timeout: 'ran out of time', refused: 'never got its turn', stopped: 'stopped', running: 'running', waiting: 'waiting', unknown: 'end not recorded' };
+const CAUSES = { another_run: 'another run was using it', outside_work: 'other work was on the graphics', memory: 'not enough free memory', pause_window: 'a pause was planned', heat: 'the graphics were too warm', machine: 'the machine could not be reached', ci: 'other CI jobs were running', unknown: 'not recorded' };
+const title = r => r.source === 'ci' ? [KINDS[r.kind] || words(r.kind), r.part && words(r.part)].filter(Boolean).join(': ') : 'Keel run';
+const idOf = r => [r.source, r.project, r.asked, r.kind, r.part, r.start].join('|');
+
+// ---- state; range, filter and zoom live in the address ----
+let hours = 24, project = null, view = null, rep = null, now = null, skew = 0, failed = 0, contact = 0;
+let marker = null, pinned = false, openRun = null, runs = [];
+const epoch = () => Date.now() / 1000 + skew;
+function readAddress() {
+  const q = Number(new URLSearchParams(location.search).get('hours'));
+  hours = RANGES.some(([v]) => v === q) ? q : 24;
+  const f = new URLSearchParams(location.hash.slice(1));
+  project = f.get('project');
+  const a = Number(f.get('from')), b = Number(f.get('to'));
+  view = a > 0 && b > a ? [a, b] : null;
+}
+function writeAddress() {
+  const f = new URLSearchParams();
+  if (project) f.set('project', project);
+  if (view) { f.set('from', Math.round(view[0])); f.set('to', Math.round(view[1])); }
+  history.pushState(null, '', '?hours=' + hours + (f.size ? '#' + f : ''));
+}
+const span = () => view || [rep.from, rep.to];
+function setProject(p) { project = project === p ? null : p; writeAddress(); render(); }
+function setView(v) { view = v; marker = null; hideTip(); writeAddress(); render(); }
+function setHours(v) { if (v === hours && !view) return; hours = v; view = null; marker = null; hideTip(); writeAddress(); ranges(); load(true); }
+
+// ---- run arithmetic ----
+const endOf = r => r.end ?? (r.result === 'running' ? epoch() : r.start);
+const clip = (r, a, b) => r.start == null ? 0 : Math.max(0, Math.min(endOf(r), b) - Math.max(r.start, a));
+/** Time in which at least one of the runs was going on. */
+function union(list, a, b) {
+  let total = 0, until = a;
+  for (const r of list.filter(r => clip(r, a, b) > 0).sort((x, y) => x.start - y.start)) {
+    const from = Math.max(r.start, until), to = Math.min(endOf(r), b);
+    if (to > from) { total += to - from; until = to; }
+  }
+  return total;
+}
+const waitOf = r => r.start != null ? r.start - r.asked : r.end != null ? r.end - r.asked : r.result === 'waiting' ? epoch() - r.asked : null;
+const mine = () => project ? runs.filter(r => r.project === project) : runs;
+const during = (list, a, b) => list.filter(r => r.asked < b && (r.start != null ? endOf(r) : r.end ?? epoch()) > a);
+/** From when on any kind of run is recorded, and from when on all kinds are. */
+const runsKnown = () => { const v = [rep.since.keel, rep.since.ci].filter(v => v != null); return v.length ? [Math.min(...v), Math.max(...v)] : [rep.to, rep.to]; };
+/** Sum over a series, weighted with the part of each point inside the time. */
+function over(key, a, b) {
+  const { start, step } = rep.series, v = rep.series[key];
+  let total = 0, known = 0;
+  for (let i = Math.max(0, Math.floor((a - start) / step)); i < v.length && start + i * step < b; i++) {
+    const w = Math.min(b, start + (i + 1) * step, rep.to) - Math.max(a, start + i * step);
+    if (v[i] != null && w > 0) { total += v[i] * w; known += w; }
+  }
+  return { total, known };
+}
+function causeOf(r) {
+  if (r.cause) return { cause: r.cause, sure: true };
+  const a = r.asked, b = r.start ?? r.end ?? epoch(), at = (a + b) / 2;
+  const others = runs.filter(o => o !== r && o.start != null && o.start <= at && endOf(o) > at);
+  if (r.source === 'ci' && others.some(o => o.source === 'ci')) return { cause: 'ci', sure: false };
+  if (others.some(o => o.source === 'keel' && o.gpu !== 'none')) return { cause: 'another_run', sure: false };
+  if (r.source === 'keel' && others.some(o => o.source === 'ci')) return { cause: 'outside_work', sure: false };
+  return { cause: 'unknown', sure: false };
+}
+/** When a CI job will probably end, from jobs of the same kind that succeeded. */
+function expected(job) {
+  const same = runs.filter(r => r.source === 'ci' && r.result === 'ok' && r.project === job.project && r.kind === job.kind && (r.part || null) === (job.part || null));
+  const d = same.map(r => r.end - r.start).sort((a, b) => a - b);
+  return d.length >= 3 ? quant(d, .5) : null;
+}
+
+// ---- 1. is it free now ----
+function renderNow() {
+  if (!now) return;
+  const age = epoch() - now.measured, lost = failed > 1 || age > 90 || !now.reachable;
+  $('brand').textContent = 'Keel · ' + (now.machine || 'this machine');
+  document.title = 'Keel · ' + (now.machine || 'usage');
+  $('live').textContent = failed > 1 ? 'No contact since ' + clockS(contact) : 'Measured ' + dur(age) + ' ago';
+  if (lost) {
+    put('headline', 'Unknown'); put('facts'); put('nowlist');
+    put('sub', failed > 1 ? 'The Mac can’t be reached, so nobody knows whether it is free. This page keeps trying.' : 'The last measurement is ' + dur(age) + ' old, so this may no longer be true.');
+    return;
+  }
+  const ci = now.ci || { running: [], waiting: [], known: true };
+  const started = j => now.epoch - (j.age_secs ?? 0);
+  const ciRuns = ci.running.map(j => ({ source: 'ci', project: j.repo, kind: j.kind, part: j.shard, start: j.age_secs == null ? null : started(j), asked: started(j), result: 'running' }));
+  const keel = now.runs.filter(r => r.result === 'running'), alone = keel.find(r => r.gpu === 'exclusive');
+  const waiting = [...now.runs.filter(r => r.result === 'waiting'), ...ci.waiting.map(j => ({ source: 'ci', project: j.repo, kind: j.kind, part: j.shard, asked: started(j), result: 'waiting' }))];
+  const list = xs => { const u = [...new Set(xs)]; return u.length < 3 ? u.join(' and ') : u.slice(0, 2).join(', ') + ' and ' + (u.length - 2) + ' more'; };
+  let head, sub = '';
+  if (alone) {
+    head = `Busy: ${alone.project} has it alone` + (alone.until ? ` until ${clock(alone.until)} at the latest` : '');
+    sub = 'Everyone else waits until this run is over.';
+  } else if (ciRuns.length) {
+    const left = ciRuns.map(j => { const d = expected(j); return d && j.start ? j.start + d : null; }), known = left.filter(v => v);
+    const until = known.length ? Math.max(...known) : null;
+    head = `Busy: CI tests ${list(ciRuns.map(j => j.project))}` + (until ? until > epoch() + 60 ? `, probably until ${clock(until)}` : ', ending any moment' : '');
+    sub = (until ? 'Estimated from how long the same jobs usually take. ' : '') + 'Light work can still run next to it.';
+  } else if (now.outside) {
+    head = 'Busy: someone uses the graphics without telling Keel'; sub = 'Keel cannot know until when.';
+  } else if (keel.length) {
+    const heavy = now.gpu_pct >= 50;
+    head = heavy ? `Busy: ${list(keel.map(r => r.project))} ${new Set(keel.map(r => r.project)).size === 1 ? 'uses' : 'use'} the graphics` : 'Free for more work';
+    sub = heavy ? 'Work without graphics can still run next to it.' : `${list(keel.map(r => r.project))} ${keel.length === 1 ? 'runs' : 'run'} something that leaves room for others.`;
+  } else if (ci.paused) {
+    head = 'Free, CI is paused' + (ci.reserved_until ? ` until ${clock(ci.reserved_until)}` : '');
+  } else head = 'Free now';
+  if (!ci.known) sub += ' The state of CI is unknown at the moment.';
+  put('headline', head); put('sub', sub.trim());
+  const f = (label, v) => h('span', {}, label + ' ', h('b', {}, v));
+  put('facts', now.gpu_pct != null && f('Graphics', Math.round(now.gpu_pct) + ' %'), now.cpu_pct != null && f('Processor', Math.round(now.cpu_pct) + ' %'),
+    now.ram_free_gb != null && f('Free memory', `${Math.round(now.ram_free_gb)} of ${gb(now.ram_total_gb)}`),
+    f('Waiting', waiting.length ? `${waiting.length}, the longest for ${dur(epoch() - Math.min(...waiting.map(r => r.asked)))}` : 'nobody'));
+  if (ci.known && ci.next_images) $('facts').append(f(ci.next_images[0] <= epoch() ? 'Image work now, until' : 'Next image work', ci.next_images[0] <= epoch() ? clock(ci.next_images[1]) : `${when(ci.next_images[0])} to ${clock(ci.next_images[1])}`));
+  const row = (r, st) => h('button', { on: { click: () => showRun(r) } }, h('span', { class: 'st' }, st), h('b', {}, r.project),
+    h('span', { class: 'r' }, title(r)), h('span', { class: 'r' }, r.result === 'running' ? r.start ? 'for ' + dur(epoch() - r.start) : '' : 'since ' + clock(r.asked)));
+  put('nowlist', [...keel, ...ciRuns].map(r => row(r, 'Running')), waiting.slice(0, 6).map(r => row(r, 'Waiting')));
+}
+
+// ---- 2. key figures ----
+function renderKpis() {
+  const [a, b] = span(), len = b - a, all = mine(), [known, full] = runsKnown(), from = Math.max(a, known), cur = during(all, a, b);
+  const canCompare = a - len >= full, partial = full > a + 60 && rep.since.keel === full ? `Keel runs are recorded only since ${when(full)}, CI jobs since ${when(known)}. ` : '';
+  const none = known > a - 60 ? `Recorded since ${dayOnly(known)}` : 'No earlier records to compare';
+  const who = project ? project : 'someone', before = view ? 'in the time just before' : { 6: 'the 6 hours before', 24: 'the day before', 168: 'the week before', 720: 'the 30 days before' }[hours];
+  const change = (x, y, show) => !canCompare ? none : Math.abs(x - y) < .5 ? 'Same as ' + before : `${show(Math.abs(x - y))} ${x > y ? 'more' : 'less'} than ${before}`;
+  const card = (label, value, note, tip) => h('div', { class: 'card' }, h('div', { class: 'k-l' }, h('span', { tip }, label)), h('div', { class: 'k-v' }, value), h('div', { class: 'k-n' }, note));
+  const used = union(all, from, b), usedBefore = union(all, a - len, a);
+  const share = b > from ? used / (b - from) : 0;
+  const started = cur.filter(r => r.asked >= a), startedBefore = all.filter(r => r.asked >= a - len && r.asked < a);
+  const cards = [card(project ? 'In use by ' + project : 'In use', b > from ? `${hrs(used)}, ${pct(share)}` : 'no records', change(used, usedBefore, hrs),
+    partial + `Time in which ${who} had at least one run or CI job going. Work that is not booked anywhere is not counted.`)];
+  if (project) {
+    const total = union(runs, from, b);
+    cards.push(card('Share of all use', total ? pct(used / total) : 'none', `All projects together: ${hrs(total)}`, partial + 'Projects can run at the same time, so the shares can add up to more than 100 %.'));
+  } else {
+    const g = over('gpu_busy', a, b), p = over('gpu_busy', a - len, a), cmp = p.known > .9 * len;
+    cards.push(card('Graphics busy', g.known ? `${hrs(g.total)}, ${pct(g.total / g.known)}` : 'no records', cmp ? change0(g.total, p.total) : rep.since.load > a - 60 ? `Recorded since ${dayOnly(rep.since.load)}` : 'No earlier records to compare',
+      `Time in which the graphics worked at ${rep.gpu_busy_pct} % or more, whoever used it. Measured every 15 seconds` + (g.known < .97 * len ? `, for ${pct(g.known / len)} of this time.` : '.')));
+    function change0(x, y) { return Math.abs(x - y) < 30 ? 'Same as ' + before : `${hrs(Math.abs(x - y))} ${x > y ? 'more' : 'less'} than ${before}`; }
+  }
+  cards.push(card('Runs', String(started.length), change(started.length, startedBefore.length, n => String(n)), partial + 'Keel runs and CI jobs that were asked for in this time.'));
+  const w = waitsIn(a, b);
+  cards.push(card('Usual wait', w.length ? dur(quant(w.map(x => x.wait), .5)) : 'no runs', w.length ? `Longest ${dur(w[w.length - 1].wait)}` : '', partial + 'Half of the runs waited shorter than this, half longer.'));
+  put('kpis', cards);
+}
+const waitsIn = (a, b) => mine().filter(r => r.asked >= a && r.asked < b && r.result !== 'unknown').map(run => ({ run, wait: Math.max(0, waitOf(run) ?? 0) })).sort((x, y) => x.wait - y.wait);
+
+// ---- the large chart ----
+let geo = null;
+const LOAD_H = 150, RAM_H = 54, BAR = 9;
+function niceTicks(a, b, width) {
+  const steps = [60, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, DAY, 2 * DAY, 5 * DAY, 7 * DAY];
+  const step = steps.find(v => (b - a) / v <= width / 78) || 7 * DAY, out = [];
+  const [hh, mm] = clock(a).split(':').map(Number), midnight = Math.floor(a / 60) * 60 - (hh * 3600 + mm * 60);
+  for (let t = midnight; t <= b; t += step) if (t >= a) out.push([t, step >= DAY || clock(t) === '00:00' ? dayOnly(t) : clock(t)]);
+  return out;
+}
+/** Averages (or peaks) for the pixels between a and b. */
+function points(key, a, b, width, peak) {
+  const { start, step } = rep.series, v = rep.series[key], n = Math.max(1, Math.round(width / 3)), out = [];
+  const i0 = Math.max(0, Math.floor((a - start) / step)), i1 = Math.min(v.length, Math.ceil((b - start) / step));
+  const per = Math.max(1, Math.ceil((i1 - i0) / n));
+  for (let i = i0; i < i1; i += per) {
+    const part = v.slice(i, Math.min(i + per, i1)).filter(x => x != null);
+    out.push([Math.min(b, Math.max(a, start + (i + Math.min(per, i1 - i) / 2) * step)), part.length ? peak ? Math.max(...part) : sum(part) / part.length : null]);
+  }
+  return out;
+}
+function path(pts, x, y, base) {
+  let d = '', open = null, last = null;
+  const close = () => { if (open != null && base != null) d += `L${x(last).toFixed(1)} ${base}L${x(open).toFixed(1)} ${base}Z`; open = null; };
+  for (const [t, v] of pts) {
+    if (v == null) { close(); continue; }
+    d += (open == null ? 'M' : 'L') + x(t).toFixed(1) + ' ' + y(v).toFixed(1);
+    if (open == null) open = t;
+    last = t;
+  }
+  close();
+  return d;
+}
+function renderChart() {
+  const box = $('chart'), W = box.clientWidth, [a, b] = span();
+  if (!W) return;
+  const narrow = W < 620, L = narrow ? 32 : 128, R = 6, w = W - L - R, x = t => L + (t - a) / (b - a) * w;
+  const svg = s('svg', { height: 10, 'aria-hidden': 'true' }), add = (t, p, txt) => svg.appendChild(s(t, p, txt));
+  $('chart-title').textContent = view ? `${when(a)} to ${isoDay(a) === isoDay(b) ? clock(b) : when(b)}` : 'Load and runs';
+  $('unzoom').hidden = !view;
+  put('chart-meta', narrow ? 'Drag sideways to zoom, tap for details' : 'Drag to zoom, point for details, click a run');
+  // load
+  let top = 8;
+  const y = v => top + LOAD_H - Math.min(100, v) / 100 * LOAD_H, ticks = niceTicks(a, b, w);
+  for (const v of [0, 50, 100]) { add('line', { x1: L, x2: W - R, y1: y(v), y2: y(v), stroke: 'var(--line)' }); add('text', { x: L - 6, y: y(v) + 4, 'text-anchor': 'end' }, v + (narrow ? '' : ' %')); }
+  if (!narrow) add('text', { x: 0, y: y(75) + 4 }, 'Load');
+  const gpu = points('gpu', a, b, w);
+  add('path', { d: path(points('gpu_peak', a, b, w, true), x, y), fill: 'none', stroke: 'var(--gpu)', 'stroke-opacity': .38, 'stroke-width': 1 });
+  add('path', { d: path(gpu, x, y, top + LOAD_H), fill: 'var(--gpu)', 'fill-opacity': .2 });
+  add('path', { d: path(gpu, x, y), fill: 'none', stroke: 'var(--gpu)', 'stroke-width': 1.7 });
+  add('path', { d: path(points('cpu', a, b, w), x, y), fill: 'none', stroke: 'var(--cpu)', 'stroke-width': 1.7 });
+  // memory
+  const loadTop = top; top += LOAD_H + 20;
+  const total = rep.ram_total_gb || Math.max(1, ...rep.series.ram.filter(v => v != null)), ym = v => top + RAM_H - Math.min(1, v / total) * RAM_H, ram = points('ram', a, b, w);
+  for (const v of [0, total]) { add('line', { x1: L, x2: W - R, y1: ym(v), y2: ym(v), stroke: 'var(--line)' }); add('text', { x: L - 6, y: ym(v) + 4, 'text-anchor': 'end' }, Math.round(v) + (narrow || !v ? '' : ' GB')); }
+  if (!narrow) add('text', { x: 0, y: ym(total / 2) + 4 }, 'Memory');
+  add('path', { d: path(ram, x, ym, top + RAM_H), fill: 'var(--ram)', 'fill-opacity': .2 });
+  add('path', { d: path(ram, x, ym), fill: 'none', stroke: 'var(--ram)', 'stroke-width': 1.7 });
+  top += RAM_H + 16;
+  // runs, one row per project
+  const seen = during(mine(), a, b), use = new Map();
+  for (const r of seen) use.set(r.project, (use.get(r.project) || 0) + clip(r, a, b));
+  const names = [...use.keys()].sort((p, q) => use.get(q) - use.get(p) || p.localeCompare(q)), bars = [], perSec = w / (b - a);
+  for (const name of names) {
+    const lanes = [], rowTop = top + (narrow ? 17 : 5);
+    add('line', { x1: narrow ? 0 : L, x2: W - R, y1: top, y2: top, stroke: 'var(--line)' });
+    for (const r of seen.filter(r => r.project === name).sort((p, q) => p.asked - q.asked)) {
+      const x0 = Math.max(L, x(r.start ?? r.asked)), x1 = Math.max(x0 + 2, Math.min(W - R, x(r.start != null ? endOf(r) : r.end ?? epoch())));
+      if (x0 > W - R) continue;
+      let lane = lanes.findIndex(e => e <= x0);
+      if (lane < 0) lane = lanes.length < 5 ? lanes.length : 4;
+      const yb = rowTop + lane * (BAR + 2), same = lanes[lane];
+      lanes[lane] = Math.max(same || 0, x1 + .5);
+      const color = r.start == null ? 'var(--wait)' : { failed: 'var(--bad)', timeout: 'var(--bad)', stopped: 'var(--stop)', unknown: 'var(--stop)' }[r.result] || (r.source === 'ci' ? 'var(--ci)' : 'var(--ok)');
+      const xw = Math.max(L, x(r.asked));
+      if (r.start != null && x0 - xw > 2) add('line', { x1: xw, x2: x0, y1: yb + BAR / 2, y2: yb + BAR / 2, stroke: 'var(--wait)', 'stroke-width': 2 });
+      add('rect', { x: x0.toFixed(1), y: yb, width: (x1 - x0).toFixed(1), height: BAR, rx: Math.min(2, (x1 - x0) / 2), fill: color });
+      bars.push({ x0: Math.min(x0, xw), x1, y0: yb, y1: yb + BAR, run: r });
+    }
+    const hgt = Math.max(1, lanes.length) * (BAR + 2), label = add('text', { class: 'p', x: 0, y: narrow ? top + 13 : rowTop + 10 }, name.length > 17 && !narrow ? name.slice(0, 16) + '…' : name);
+    label.addEventListener('click', e => { e.stopPropagation(); setProject(name); });
+    label.addEventListener('pointerdown', e => e.stopPropagation());
+    top = rowTop + hgt + 6;
+  }
+  if (!names.length) { add('text', { x: L, y: top + 14 }, 'No runs in this time'); top += 24; }
+  for (const [t, label] of ticks) {
+    const anchor = x(t) < L + 18 ? 'start' : x(t) > W - 24 ? 'end' : 'middle';
+    svg.prepend(s('line', { x1: x(t), x2: x(t), y1: loadTop, y2: top, stroke: 'var(--line)', 'stroke-opacity': .55 }));
+    add('text', { x: x(t), y: top + 16, 'text-anchor': anchor }, label);
+  }
+  const line = add('line', { y1: loadTop, y2: top, stroke: 'var(--ink-2)', 'stroke-dasharray': '3 3', visibility: 'hidden' });
+  const sel = add('rect', { y: loadTop, height: top - loadTop, fill: 'var(--ink-2)', 'fill-opacity': .16, visibility: 'hidden' });
+  svg.setAttribute('height', top + 22);
+  box.replaceChildren(svg);
+  geo = { L, w, a, b, x, bars, line, sel, perSec, t: px => Math.min(b, Math.max(a, a + (px - L) / w * (b - a))) };
+  const key = (c, t, bar) => h('span', {}, h('i', { style: { background: c }, class: bar ? 'b' : '' }), t);
+  put('legend', key('var(--gpu)', 'Graphics, thin line is the peak'), rep.since.cpu && key('var(--cpu)', rep.since.cpu > a + 600 ? `Processor, recorded since ${when(rep.since.cpu)}` : 'Processor'), key('var(--ram)', 'Memory in use'),
+    key('var(--ok)', 'Keel run', 1), key('var(--ci)', 'CI job', 1), key('var(--bad)', 'Failed', 1), key('var(--stop)', 'Stopped', 1), key('var(--wait)', 'Waiting', 1));
+  if (marker != null) mark(marker, pinned);
+}
+function activeAt(t) {
+  const near = 1.5 / geo.perSec;
+  return during(mine(), t - near, t + near).sort((p, q) => (p.start == null) - (q.start == null) || p.asked - q.asked);
+}
+/** Puts the marker and its tooltip at a time; they stay there through a refresh. */
+function mark(t, pin, at) {
+  if (!geo || t < geo.a || t > geo.b) { marker = null; return hideTip(); }
+  marker = t; pinned = !!pin;
+  geo.line.setAttribute('x1', geo.x(t)); geo.line.setAttribute('x2', geo.x(t)); geo.line.setAttribute('visibility', 'visible');
+  const { start, step } = rep.series, i = Math.floor((t - start) / step), val = k => rep.series[k][i];
+  const row = (k, v) => v != null && h('div', { class: 'row' }, h('span', {}, k), h('span', {}, v));
+  const act = activeAt(t), shown = act.slice(0, pin ? 8 : 5);
+  const tip = $('tip');
+  tip.classList.toggle('pin', !!pin);
+  tip.replaceChildren(...[h('b', {}, dayName(t) + ', ' + clock(t)),
+    row(step > 60 ? `Graphics, ${dur(step)} average` : 'Graphics', val('gpu') != null ? `${Math.round(val('gpu'))} %, peak ${Math.round(val('gpu_peak'))} %` : 'not recorded'),
+    row('Processor', val('cpu') != null ? Math.round(val('cpu')) + ' %' : null),
+    row('Memory in use', val('ram') != null ? gb(val('ram')) : null),
+    ...shown.map(r => {
+      const text = [h('span', {}, h('b', {}, r.project), ' ' + title(r)), h('span', { style: { textAlign: 'right' } }, r.start == null || r.start > t ? 'waiting' : r.end == null ? RESULTS[r.result] : (r.result !== 'ok' ? RESULTS[r.result] + ' ' : r.end > epoch() ? 'until ' : 'ended ') + clock(r.end))];
+      return pin ? h('button', { on: { click: () => showRun(r) } }, text) : h('div', { class: 'row' }, text);
+    }),
+    act.length > shown.length ? h('div', { class: 'more' }, `and ${act.length - shown.length} more` + (pin ? ', zoom in to see them' : '')) : null,
+    !act.length && h('div', { class: 'more' }, 'No runs at this time')].filter(Boolean));
+  const box = $('chart').getBoundingClientRect();
+  place(tip, box.left + geo.x(t), at ?? Math.max(box.top, 0) + 40);
+}
+function place(tip, x, y) {
+  tip.hidden = false;
+  const w = tip.offsetWidth, ht = tip.offsetHeight, left = x + 16 + w < innerWidth - 8 ? x + 16 : x - 16 - w;
+  tip.style.left = Math.max(10, Math.min(left, innerWidth - w - 10)) + 'px';
+  tip.style.top = Math.max(8, Math.min(y, innerHeight - ht - 8)) + 'px';
+}
+function hideTip() { $('tip').hidden = true; pinned = false; if (geo) geo.line.setAttribute('visibility', 'hidden'); }
+function setUpChart() {
+  const box = $('chart'); let down = null;
+  const pos = e => { const r = box.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
+  const hit = (px, py, slack) => geo.bars.filter(b => px >= b.x0 - slack && px <= b.x1 + slack && py >= b.y0 - slack && py <= b.y1 + slack)
+    .sort((p, q) => Math.abs((p.y0 + p.y1) / 2 - py) - Math.abs((q.y0 + q.y1) / 2 - py) || Math.abs((p.x0 + p.x1) / 2 - px) - Math.abs((q.x0 + q.x1) / 2 - px))[0];
+  box.addEventListener('pointerdown', e => { if (e.button || !geo) return; const [px, py] = pos(e); down = { px, py, id: e.pointerId, moved: false }; });
+  box.addEventListener('pointermove', e => {
+    if (!geo) return;
+    const [px, py] = pos(e);
+    if (down) {
+      if (Math.abs(px - down.px) > 6 && !down.moved) { down.moved = true; box.setPointerCapture(down.id); hideTip(); marker = null; }
+      if (down.moved) {
+        const p = geo.x(geo.t(px)), q = geo.x(geo.t(down.px));
+        geo.sel.setAttribute('x', Math.min(p, q)); geo.sel.setAttribute('width', Math.abs(p - q)); geo.sel.setAttribute('visibility', 'visible');
+      }
+    } else if (e.pointerType === 'mouse' && !pinned && px >= geo.L - 4) {
+      mark(geo.t(px), false, e.clientY + 14);
+      box.style.cursor = hit(px, py, 0) ? 'pointer' : '';
+    }
+  });
+  box.addEventListener('pointerup', e => {
+    if (!down || !geo) return;
+    const [px, py] = pos(e), d = down; down = null;
+    if (d.moved) {
+      const a = geo.t(Math.min(px, d.px)), b = geo.t(Math.max(px, d.px));
+      geo.sel.setAttribute('visibility', 'hidden');
+      if (b - a >= Math.max(300, 4 * rep.series.step)) setView([a, b]);
+      return;
+    }
+    if (e.pointerType === 'mouse') { const bar = hit(px, py, 1); if (bar) return showRun(bar.run); }
+    if (pinned) { marker = null; return hideTip(); }
+    if (px >= geo.L - 4) mark(geo.t(px), true, e.clientY + 18);
+  });
+  box.addEventListener('pointercancel', () => { down = null; if (geo) geo.sel.setAttribute('visibility', 'hidden'); });
+  box.addEventListener('pointerleave', () => { if (!pinned && !down) { marker = null; hideTip(); } });
+  box.addEventListener('dblclick', () => view && setView(null));
+  box.addEventListener('keydown', e => {
+    if (!geo) return;
+    const len = geo.b - geo.a, t = marker ?? geo.b - len / 2, step = len / (e.shiftKey ? 12 : 96);
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') mark(Math.min(geo.b, Math.max(geo.a, t + (e.key === 'ArrowLeft' ? -step : step))), false);
+    else if (e.key === 'Enter') { mark(t, true); $('tip').querySelector('button')?.focus(); }
+    else if (e.key === '+' || e.key === '=') { if (len / 2 >= Math.max(300, 4 * rep.series.step)) { const a = Math.max(rep.from, t - len / 4); setView([a, Math.min(rep.to, a + len / 2)]); mark(t, false); } }
+    else if (e.key === '-') { const a = Math.max(rep.from, t - len), b = Math.min(rep.to, t + len); setView(a <= rep.from && b >= rep.to ? null : [a, b]); mark(t, false); }
+    else return;
+    e.preventDefault();
+    if (e.key.startsWith('Arrow')) $('say').textContent = $('tip').innerText.replace(/\n+/g, ', ');
+  });
+  document.addEventListener('keydown', e => {
+    if (e.key !== 'Escape' || $('run').open) return;
+    if (!$('tip').hidden) { marker = null; hideTip(); box.contains(document.activeElement) || $('tip').contains(document.activeElement) || box.focus(); }
+    else if (view) setView(null);
+  });
+  document.addEventListener('pointerdown', e => { if (pinned && !box.contains(e.target) && !$('tip').contains(e.target)) { marker = null; hideTip(); } });
+  new ResizeObserver(() => rep && renderChart()).observe(box);
+  addEventListener('scroll', () => { if (!$('tip').hidden) { marker = null; hideTip(); } }, { passive: true });
+}
+
+// ---- 3. who uses it ----
+function renderWho() {
+  const [a, b] = span(), by = new Map();
+  for (const r of during(runs, a, b)) { if (!by.has(r.project)) by.set(r.project, []); by.get(r.project).push(r); }
+  const rows = [...by].map(([name, list]) => {
+    const keel = union(list.filter(r => r.source === 'keel'), a, b), ci = union(list.filter(r => r.source === 'ci'), a, b);
+    return { name, n: list.length, keel, ci, all: union(list, a, b), added: sum(list.map(r => clip(r, a, b))) };
+  }).sort((p, q) => q.all - p.all || q.n - p.n), most = Math.max(1, ...rows.map(r => r.keel + r.ci));
+  if (!rows.length) return put('who', h('p', { class: 'meta' }, 'No runs in this time.'));
+  put('who', h('div', { class: 'rows' }, rows.map(r => h('button', { class: 'use', 'aria-pressed': project === r.name, tip: `CI jobs ${hrs(r.ci)}, Keel runs ${hrs(r.keel)}. All its runs added up: ${hrs(r.added)}.`, style: { textDecoration: 'none', cursor: 'pointer' }, on: { click: () => setProject(r.name) } },
+    h('b', {}, r.name), h('span', { class: 'track' }, r.keel > 0 && h('i', { style: { width: r.keel / most * 100 + '%' } }), r.ci > 0 && h('i', { class: 'ci', style: { width: r.ci / most * 100 + '%' } })),
+    h('span', { class: 'v' }, hrs(r.all), ' ', h('small', {}, count(r.n, 'run')))))),
+    h('div', { class: 'legend' }, h('span', {}, h('i', { class: 'b', style: { background: 'var(--ok)' } }), 'Keel runs'), h('span', {}, h('i', { class: 'b', style: { background: 'var(--ci)' } }), 'CI jobs')));
+}
+
+// ---- 4. waiting ----
+function runRow(r, right) { return h('button', { class: 'line', on: { click: () => showRun(r) } }, h('span', { class: 't' }, h('b', {}, r.project), ' ' + title(r), h('br'), h('small', {}, when(r.asked))), h('span', {}, right)); }
+function renderWaits() {
+  const [a, b] = span(), w = waitsIn(a, b), v = w.map(x => x.wait);
+  if (!w.length) return put('waits', h('p', { class: 'meta' }, 'Nobody asked for a run in this time.'));
+  const long = w.filter(x => x.wait > 60), st = (n, l, tip) => h('div', {}, h('b', {}, n), h('span', { tip }, l));
+  const steps = [['Under 5 s', 5], ['5 to 60 s', 60], ['1 to 5 min', 300], ['5 to 15 min', 900], ['15 to 60 min', 3600], ['Over 1 h', Infinity]];
+  let low = -1; const bins = steps.map(([label, up]) => { const n = v.filter(x => x > low && x <= up).length; low = up; return [label, n]; }), most = Math.max(...bins.map(x => x[1]));
+  const by = new Map(); let guessed = 0;
+  for (const x of long) { const c = causeOf(x.run); guessed += !c.sure; const e = by.get(c.cause) || { n: 0, t: 0 }; e.n++; e.t += x.wait; by.set(c.cause, e); }
+  put('waits', h('div', { class: 'stats' }, st(dur(quant(v, .5)), 'usual wait', 'The middle value: half waited shorter, half longer.'), st(dur(quant(v, .95)), '19 of 20 waited less', 'One in twenty waited longer than this.'),
+      st(dur(v[v.length - 1]), 'longest'), st(`${long.length} of ${w.length}`, 'over a minute')),
+    h('div', { class: 'dist' }, bins.flatMap(([l, n]) => [h('span', {}, l), h('i', { style: { width: n / most * 100 + '%' } }), h('span', {}, String(n))])),
+    long.length > 0 && [h('div', { class: 'h3' }, guessed ? h('span', { tip: `Keel notes the reason from ${rep.since.cpu ? when(rep.since.cpu) : 'today'} on. For ${count(guessed, 'wait')} it is worked out from what ran at that moment.` }, 'Why they waited over a minute') : 'Why they waited over a minute'),
+      h('div', { class: 'rows' }, [...by].sort((p, q) => q[1].t - p[1].t).map(([c, e]) => h('div', { class: 'line', style: { minHeight: '34px', padding: '4px 8px' } }, h('span', {}, CAUSES[c][0].toUpperCase() + CAUSES[c].slice(1)), h('span', {}, `${e.n === 1 ? 'once' : e.n + ' times'}, ${hrs(e.t)}`)))),
+      h('div', { class: 'h3' }, 'Longest waits'), h('div', { class: 'rows' }, long.slice(-4).reverse().map(x => runRow(x.run, dur(x.wait))))]);
+}
+
+// ---- 5. quiet hours ----
+function renderHeat() {
+  const { start, step, gpu, gpu_busy, cpu } = rep.hourly, days = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+  const cells = Array.from({ length: 7 }, () => Array.from({ length: 24 }, () => []));
+  gpu.forEach((v, i) => { if (v != null) { const t = start + i * step + step / 2; cells[days.indexOf(wdOf(t))][Number(hourOf(t))].push([v, gpu_busy[i], cpu[i]]); } });
+  const avg = (c, k) => { const v = c.map(e => e[k]).filter(e => e != null); return v.length ? sum(v) / v.length : null; };
+  const all = days.map((_, d) => cells[d].map(c => avg(c, 0))), most = Math.max(20, ...all.flat().filter(v => v != null));
+  const out = [];
+  days.forEach((d, i) => {
+    out.push(h('span', {}, d));
+    for (let x = 0; x < 24; x++) {
+      const v = all[i][x], c = cells[i][x], p = n => String(n).padStart(2, '0'), pc = avg(c, 2);
+      const text = `${d}, ${p(x)}:00 to ${p((x + 1) % 24)}:00. ` + (v == null ? 'Nothing recorded yet.' : `Graphics ${Math.round(v)} % on average, busy ${pct(avg(c, 1))} of the time` + (pc != null ? `, processor ${Math.round(pc)} %` : '') + `. From ${count(c.length, 'day')}.`);
+      out.push(h('i', { class: v == null ? 'none' : '', 'data-tip': text, 'aria-label': text, role: 'img', style: v == null ? {} : { background: `rgba(var(--heat),${(.04 + .92 * v / most).toFixed(2)})` } }));
+    }
+  });
+  out.push(h('span')); for (let x = 0; x < 24; x += 6) out.push(h('span', { class: 'h', style: { gridColumn: 'span 6' } }, String(x).padStart(2, '0') + ':00'));
+  put('heat', out);
+  const hour = Array.from({ length: 24 }, (_, x) => { const v = cells.flatMap(d => d[x]).map(e => e[0]); return v.length ? sum(v) / v.length : null; });
+  let best = null;
+  if (hour.every(v => v != null)) for (let x = 0; x < 24; x++) { const v = (hour[x] + hour[(x + 1) % 24] + hour[(x + 2) % 24]) / 3; if (!best || v < best.v) best = { x, v }; }
+  const p = n => String(n % 24).padStart(2, '0') + ':00', n = Math.round((rep.to - start) / DAY);
+  put('heat-answer', best ? `Usually quietest from ${p(best.x)} to ${p(best.x + 3)}, with the graphics at ${Math.round(best.v)} % on average.` : 'Not enough records yet to name the quietest hours.');
+  put('heat-meta', h('span', { tip: 'Average load of the graphics, for all projects together. The darker the field, the busier. The filter and the range do not change it.' }, `Dubai time, last ${count(n, 'day')}`));
+}
+
+// ---- 6. what is lost ----
+function renderLost() {
+  const [a, b] = span(), list = during(mine(), a, b), bad = list.filter(r => ['failed', 'timeout', 'refused', 'stopped'].includes(r.result)), out = [];
+  const lost = sum(bad.map(r => clip(r, a, b))), whole = sum(list.map(r => clip(r, a, b)));
+  const groups = new Map();
+  for (const r of bad) { const k = r.project + '|' + title(r) + '|' + r.result, g = groups.get(k) || { r, n: 0, t: 0 }; g.n++; g.t += clip(r, a, b); if (r.asked >= g.r.asked) g.r = r; groups.set(k, g); }
+  out.push(h('p', { class: 'answer' }, bad.length ? `${bad.length} of ${count(list.length, 'run')} failed or were stopped. They used ${hrs(lost)} of run time` + (whole ? `, ${pct(lost / whole)} of all.` : '.') : list.length ? `All ${list.length} runs finished well.` : 'No runs in this time.'));
+  if (bad.length) out.push(h('div', { class: 'rows' }, [...groups.values()].sort((p, q) => q.t - p.t || q.n - p.n).slice(0, 6).map(g => h('button', { class: 'line', on: { click: () => showRun(g.r) } },
+    h('span', { class: 't' }, h('b', {}, g.r.project), ' ' + title(g.r), h('br'), h('small', {}, RESULTS[g.r.result] + (g.n > 1 ? ` ${g.n} times, last ` : ', ') + when(g.r.asked))), h('span', {}, hrs(g.t))))));
+  if (!project) {
+    const m = over('idle_model', a, b);
+    if (m.known && m.total / m.known > 1) out.push(h('div', { class: 'h3' }, 'Memory held for nothing'), h('p', { class: 'k-n' }, h('span', { tip: `Averaged over the time measured. ${rep.ram_total_gb ? pct(m.total / m.known / rep.ram_total_gb) + ' of the whole memory.' : ''}` }, `${gb(m.total / m.known)} on average`), ' were taken by a language model that answered nobody.'));
+  }
+  put('lost', out);
+}
+
+// ---- batch servers ----
+function renderBatch() {
+  const b = now?.batch, box = $('batch');
+  box.hidden = !b;
+  if (!b) return;
+  const hosts = b.hosts || [];
+  box.replaceChildren(h('div', { class: 'head' }, h('h2', {}, 'Batch servers'), h('span', { class: 'meta' }, 'Booked elsewhere, shown here for a look')),
+    hosts.length ? h('div', { class: 'rows' }, hosts.map(x => h('div', { class: 'line' }, h('span', { class: 't' }, h('b', {}, x.name), h('br'), h('small', {}, x.state === 'unknown' ? 'State unknown' : (x.state === 'open' ? 'Takes jobs' : 'Takes no new jobs now') + (x.jobs_running != null ? `, ${x.jobs_running} running` : '') + (x.jobs_waiting ? `, ${x.jobs_waiting} waiting` : ''))),
+      h('span', { class: 'v' }, x.cpus_total != null && x.cpus_used != null ? `${Math.max(0, Math.round(x.cpus_total - x.cpus_used))} of ${Math.round(x.cpus_total)} processors free` : '', h('br'), h('small', {}, x.mem_total_gb != null && x.mem_used_gb != null ? `${Math.max(0, Math.round(x.mem_total_gb - x.mem_used_gb))} of ${gb(x.mem_total_gb)} memory free` : '')))))
+      : h('p', { class: 'meta' }, 'Their state is unknown at the moment.'));
+}
+
+// ---- one run ----
+function showRun(r) {
+  if (!openRun) hideTip();
+  openRun = r;
+  const box = $('run'), w = waitOf(r), c = w > 5 ? causeOf(r) : null, row = (k, v) => v && [h('dt', {}, k), h('dd', {}, v)];
+  const usual = r.source === 'ci' && r.result === 'running' ? expected(r) : null;
+  box.replaceChildren(h('h2', { id: 'run-title' }, `${r.project}: ${title(r)}`), h('dl', {}, [
+    row('Result', RESULTS[r.result]), row('Asked for', dayName(r.asked) + ', ' + clockS(r.asked)), row('Waited', w == null ? null : dur(w)), row('Waited because', c && CAUSES[c.cause] + (c.sure || c.cause === 'unknown' ? '' : ' (worked out)')),
+    row('Started', r.start != null && clockS(r.start)), row('Ended', r.end != null && r.start != null && clockS(r.end)), row('Ran for', r.start != null && (r.end != null || r.result === 'running') && dur(endOf(r) - r.start)),
+    row('Ends at the latest', r.result === 'running' && r.until != null && clock(r.until)), row('Usually takes', usual && dur(usual)), row('Memory asked', r.ram_gb ? gb(r.ram_gb) : null),
+    row('Graphics', { exclusive: 'for itself alone', shared: 'shared with others', none: 'not used' }[r.gpu])].filter(Boolean).flat()),
+    h('div', { class: 'actions' }, rep && r.start != null && h('button', { class: 'btn', on: { click: () => { const len = Math.max(600, endOf(r) - r.asked, 8 * rep.series.step), a = Math.max(rep.from, r.asked - len / 2), b = Math.min(rep.to, Math.max(endOf(r) + len / 2, a + 2 * len)); box.close(); setView([a, b]); $('chart').scrollIntoView({ block: 'center' }); } } }, 'Show in the chart'),
+      h('button', { class: 'btn', on: { click: () => { box.close(); if (project !== r.project) setProject(r.project); } } }, `Only ${r.project}`), h('button', { class: 'btn', autofocus: true, on: { click: () => box.close() } }, 'Close')));
+  if (!box.open) box.showModal();
+}
+
+// ---- hints on numbers: hover, focus or tap ----
+function setUpHints() {
+  let shown = null;
+  const show = e => { const el = e.target.closest?.('[data-tip]'); if (!el || marker != null) return; shown = el; const t = $('tip'); t.classList.remove('pin'); t.textContent = el.dataset.tip; const r = el.getBoundingClientRect(); place(t, r.left + Math.min(r.width, 60) - 16, r.bottom + 8); };
+  const hide = () => { if (shown) { shown = null; if (marker == null) $('tip').hidden = true; } };
+  document.addEventListener('pointerover', e => e.pointerType === 'mouse' && show(e));
+  document.addEventListener('pointerout', e => e.pointerType === 'mouse' && hide());
+  document.addEventListener('focusin', e => e.target.matches?.(':focus-visible') && show(e));
+  document.addEventListener('focusout', hide);
+  document.addEventListener('click', e => { const el = e.target.closest?.('[data-tip]'); if (el && !el.matches('button')) show(e); else hide(); });
+  // A refresh replaces the elements; the hint stays with the one now in the same place.
+  return () => { if (shown && !shown.isConnected) { const again = [...document.querySelectorAll('[data-tip]')].find(e => e.textContent === shown.textContent && e.className === shown.className); if (again) { shown = again; $('tip').textContent = again.dataset.tip; } else hide(); } };
+}
+
+// ---- drawing and loading ----
+function ranges() { put('ranges', RANGES.map(([v, l]) => h('button', { 'aria-pressed': v === hours, on: { click: () => setHours(v) } }, l))); }
+let keepHint = () => {};
+function render() {
+  renderNow();
+  if (!rep) return;
+  // Focus stays on the same control when its list is drawn again.
+  const f = document.activeElement, home = f?.closest?.('[id]'), at = home && home !== f ? [...home.querySelectorAll('button,[tabindex]')].indexOf(f) : -1;
+  const chip = $('filter');
+  chip.hidden = !project; chip.textContent = project ? `Only ${project} ✕` : ''; chip.setAttribute('aria-label', `Remove the filter ${project}`);
+  $('body').hidden = false;
+  renderKpis(); renderChart(); renderWho(); renderWaits(); renderHeat(); renderLost(); renderBatch();
+  put('foot', `Times are Dubai time. CI jobs are recorded since ${rep.since.ci ? dayName(rep.since.ci) : 'never'}, Keel runs since ${rep.since.keel ? dayName(rep.since.keel) : 'never'}, load since ${rep.since.load ? dayName(rep.since.load) : 'never'}` + (rep.since.cpu ? `, the processor since ${dayName(rep.since.cpu)}` : '') + `. Not measured on this machine: power, temperature and the number of words the language model writes.` + (rep.unreadable ? ` ${count(rep.unreadable, 'run')} could not be read and is missing.` : ''));
+  if (at >= 0 && !f.isConnected) home.querySelectorAll('button,[tabindex]')[at]?.focus({ preventScroll: true });
+  keepHint();
+}
+// A report counts as due until it has arrived; only the choice of another range overtakes it.
+let asking = 0, nextReport = 0, onItsWay = null;
+async function load(full) {
+  if (onItsWay === hours) return;
+  const mineIs = ++asking, wanted = hours;
+  if (full) {
+    onItsWay = hours; nextReport = 0;
+    // The figures of the previous range fade until those of the chosen one are here.
+    $('app').classList.toggle('stale', !!rep && rep.hours !== wanted);
+  }
+  try {
+    const res = await fetch(full ? '/data?hours=' + wanted : '/data?now', { cache: 'no-store', signal: AbortSignal.timeout(20000) });
+    if (!res.ok) throw new Error(res.status);
+    const d = await res.json();
+    if (mineIs !== asking || wanted !== hours) return;
+    now = d.now; skew = now.epoch - Date.now() / 1000; contact = now.epoch; failed = 0;
+    if (d.report) {
+      rep = d.report; runs = rep.runs; $('app').classList.remove('stale');
+      // Nothing to show before the first record of any kind.
+      rep.from = Math.max(rep.from, Math.min(...Object.values(rep.since).filter(v => v != null), rep.to - 3600)); nextReport = Date.now() + (hours > 168 ? 240000 : 60000);
+      if (view && (view[1] <= rep.from || view[0] >= rep.to)) view = null;
+      render();
+    } else { renderNow(); renderBatch(); }
+  } catch (e) {
+    if (mineIs !== asking) return;
+    failed++;
+    if (now) renderNow(); else if (failed > 1) { put('headline', 'Unknown'); put('sub', 'The Mac can’t be reached at the moment. This page keeps trying.'); $('live').textContent = 'No contact'; }
+  } finally {
+    if (full && mineIs === asking) onItsWay = null;
+  }
+}
+readAddress(); ranges(); setUpChart(); keepHint = setUpHints();
+$('unzoom').addEventListener('click', () => setView(null));
+$('filter').addEventListener('click', () => setProject(project));
+$('run').addEventListener('close', () => { openRun = null; });
+$('run').addEventListener('click', e => { if (e.target === $('run')) $('run').close(); });
+addEventListener('popstate', () => { const old = hours; readAddress(); ranges(); marker = null; hideTip(); if (old !== hours) load(true); else render(); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden) load(Date.now() > nextReport); });
+setInterval(() => { if (!document.hidden) load(Date.now() > nextReport); }, 5000);
+load(true);
+})();
+</script>
+</body>
+</html>

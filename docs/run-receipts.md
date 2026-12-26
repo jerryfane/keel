@@ -1,5 +1,7 @@
 # Attached run receipts
 
+The usage page is built from these receipts; see [usage-page.md](usage-page.md).
+
 Schema: `keel.attached-run-receipt/1`
 
 Every `keel run` writes one receipt. The writer is the `keel run` process itself (the
@@ -119,7 +121,7 @@ tell the two apart, so both are `interrupted`.
 
 ## Retention
 
-Receipts are kept for 30 days and at most 2,000 per account. Starting an attached run deletes what
+Receipts are kept for 62 days and at most 10,000 per account. Starting an attached run deletes what
 is over a limit, oldest first, but never the receipt of a live run. They are in
 `<lock_dir>/receipts/`. Copy what you need for longer.
 

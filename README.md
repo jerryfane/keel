@@ -39,7 +39,7 @@ use `cargo build --release --locked` and run `./target/release/keel status`.
 | A fresh probe instead of cached data | `keel status --live` |
 | A desktop table or JSON for scripts | `keel status --wide` or `--json` |
 | A static HTML snapshot | `keel dashboard --out keel.html` |
-| The read-only console on `127.0.0.1:18910` | `keel web` |
+| Who uses it, how well, and who waits: a page on `127.0.0.1:18910`; the read-only console is at `/console` | `keel web` |
 
 After an update or a rollback, restart `keel collect`, `keel daemon` and
 `keel web` together: they read each other's files, and an older version may

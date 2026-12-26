@@ -1,7 +1,9 @@
 pub mod batch_view;
 pub mod config;
 pub mod console;
+mod cpu;
 pub mod gateway;
+pub mod insights;
 mod job_key;
 pub mod jobs;
 mod lease_holders;
