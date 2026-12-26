@@ -1,0 +1,158 @@
+//! A sample that shows GPU work outside Keel is checked again live before a run waits for it.
+//! Real binary, real collector; only the macOS tools that read the hardware are replaced.
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+use std::time::Instant;
+
+struct Rig {
+    tmp: tempfile::TempDir,
+}
+
+impl Rig {
+    /// A Mac whose last sample shows a GPU at 90% without a lease.
+    fn sampled_busy() -> Rig {
+        let rig = Rig {
+            tmp: tempfile::tempdir().unwrap(),
+        };
+        let root = rig.tmp.path().display().to_string();
+        fs::write(
+            rig.path("keel.toml"),
+            format!(
+                r#"state_dir = "{root}/state"
+lock_dir = "{root}/locks"
+gpu_process_hints = ["no-such-process-anywhere"]
+[[nodes]]
+name = "mac-1"
+lock_target = "mac-1"
+kind = "macos"
+"#
+            ),
+        )
+        .unwrap();
+        fs::create_dir(rig.path("bin")).unwrap();
+        rig.tool("sysctl", "echo 274877906944");
+        rig.tool(
+            "vm_stat",
+            r#"cat <<'E'
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                                  8472551.
+Pages active:                                3952672.
+Pages inactive:                              3933611.
+Pages speculative:                             18306.
+Pages wired down:                             400000.
+Pages purgeable:                               10000.
+File-backed pages:                           1000000.
+Pages occupied by compressor:                      0.
+E"#,
+        );
+        // Prints the first line of `util` and drops it, except for the last one.
+        rig.tool(
+            "ioreg",
+            &format!(
+                r#"f="{root}/util"; u=$(head -n 1 "$f")
+if [ "$(wc -l < "$f")" -gt 1 ]; then tail -n +2 "$f" > "$f.new"; mv "$f.new" "$f"; fi
+if [ "$u" = broken ]; then exit 1; fi
+echo "\"PerformanceStatistics\" = {{\"Alloc system memory\"=1000,\"Device Utilization %\"=$u}}""#
+            ),
+        );
+        rig.gpu(&["90"]);
+        let out = rig.keel(&["collect", "--once"]);
+        assert!(out.status.success(), "{out:?}");
+        let state = fs::read_to_string(rig.path("state/state.json")).unwrap();
+        let state: serde_json::Value = serde_json::from_str(&state).unwrap();
+        assert_eq!(state["nodes"][0]["external_manual_busy"], true, "{state}");
+        rig
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.tmp.path().join(name)
+    }
+
+    fn tool(&self, name: &str, body: &str) {
+        let path = self.path("bin").join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn gpu(&self, readings: &[&str]) {
+        fs::write(self.path("util"), readings.join("\n") + "\n").unwrap();
+    }
+
+    fn keel(&self, args: &[&str]) -> Output {
+        let path = format!(
+            "{}:{}",
+            self.path("bin").display(),
+            std::env::var("PATH").unwrap()
+        );
+        Command::new(env!("CARGO_BIN_EXE_keel"))
+            .env("PATH", path)
+            .arg("--config")
+            .arg(self.path("keel.toml"))
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    /// Whether a run gets the GPU within its queue timeout.
+    fn runs(&self, gpu: &str) -> bool {
+        let ran = self.path("ran");
+        let _ = fs::remove_file(&ran);
+        let out = self.keel(&[
+            "run",
+            "--owner",
+            "next",
+            "--node",
+            "mac-1",
+            "--ram",
+            "0",
+            "--gpu",
+            gpu,
+            "--timeout",
+            "5",
+            "--",
+            "touch",
+            ran.to_str().unwrap(),
+        ]);
+        let text = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.success(), ran.exists(), "{text}");
+        if !ran.exists() {
+            assert!(text.contains("external/manual GPU"), "{text}");
+        }
+        ran.exists()
+    }
+}
+
+#[test]
+fn work_that_ended_after_the_sample_does_not_hold_the_next_run() {
+    for gpu in ["shared", "exclusive"] {
+        let rig = Rig::sampled_busy();
+        rig.gpu(&["3"]);
+        let asked = Instant::now();
+        assert!(rig.runs(gpu), "{gpu}");
+        assert!(asked.elapsed().as_secs() < 5, "{gpu}: waited for a sample");
+    }
+}
+
+#[test]
+fn work_outside_keel_still_holds_the_next_run() {
+    let rig = Rig::sampled_busy();
+    assert!(!rig.runs("shared"), "GPU still busy");
+    assert!(!rig.runs("exclusive"), "GPU still busy");
+}
+
+#[test]
+fn one_free_reading_between_two_bursts_is_not_enough() {
+    let rig = Rig::sampled_busy();
+    rig.gpu(&["3", "90"].repeat(20));
+    assert!(!rig.runs("exclusive"));
+}
+
+#[test]
+fn a_failed_reading_never_counts_as_free() {
+    let rig = Rig::sampled_busy();
+    rig.gpu(&["broken"]);
+    assert!(!rig.runs("exclusive"));
+}

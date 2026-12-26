@@ -53,6 +53,8 @@ pub const EXIT_YIELD: i32 = 143;
 const REMOTE_CMD_TIMEOUT_SECS: u64 = 12;
 const PAUSE_STOP_BUFFER_I64: i64 = PAUSE_WINDOW_STOP_BUFFER_SECS as i64;
 const MAX_REMOTE_PAUSE_PROBE_FAILURES: u32 = 3;
+/// Between the two free readings that overrule a sample showing work outside Keel.
+const EXTERNAL_RECHECK_PAUSE: Duration = Duration::from_millis(500);
 const SSH_BASE_OPTS: &[&str] = &["-o", "BatchMode=yes", "-o", "ConnectTimeout=5"];
 
 static ID_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -1258,6 +1260,32 @@ fn probe_remote_nvidia_unleased_live(
     )
 }
 
+/// Whether work outside Keel still uses the GPU that the last sample showed busy, and why.
+///
+/// A sample can be a whole collection interval old, so it often shows work that has ended since.
+/// Two free readings are needed: other work can pause between two bursts. A reading that fails
+/// leaves the sample's verdict in place.
+fn external_work_now(
+    cfg: &KeelConfig,
+    nc: &NodeConfig,
+    sampled_reason: Option<&str>,
+    live_lease: Option<&ActiveLeaseSummary>,
+) -> (bool, Option<String>) {
+    let pats = cfg.resident_patterns_for_node(&nc.name);
+    for pause in [Duration::ZERO, EXTERNAL_RECHECK_PAUSE] {
+        std::thread::sleep(pause);
+        let live =
+            probe_local_hardware_inline(nc, &pats, &cfg.gpu_process_hints, live_lease, false);
+        if live.external_manual_busy {
+            return (true, live.external_manual_reason);
+        }
+        if !live.reachable || live.gpu_util_pct.is_none() {
+            return (true, sampled_reason.map(str::to_owned));
+        }
+    }
+    (false, None)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_target_node_state(
     cfg: &KeelConfig,
@@ -1290,13 +1318,15 @@ fn build_target_node_state(
                     (Some(a), Some(t)) => Some(a.min(t)),
                     (a, _) => a,
                 };
-                (
-                    node.reachable,
-                    tot,
-                    avail,
-                    node.external_manual_busy,
-                    node.external_manual_reason.clone(),
-                )
+                let sampled = node.external_manual_reason.as_deref();
+                let recheck =
+                    gpu_mode != GpuMode::None && state_override.is_none() && !nc.is_remote();
+                let (busy, reason) = if node.external_manual_busy && recheck {
+                    external_work_now(cfg, nc, sampled, live_lease)
+                } else {
+                    (node.external_manual_busy, sampled.map(str::to_owned))
+                };
+                (node.reachable, tot, avail, busy, reason)
             }
             None => (false, None, None, false, None),
         }
