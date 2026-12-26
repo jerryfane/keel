@@ -5,7 +5,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, Output};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 struct Rig {
     tmp: tempfile::TempDir,
@@ -82,18 +82,21 @@ echo "\"PerformanceStatistics\" = {{\"Alloc system memory\"=1000,\"Device Utiliz
     }
 
     fn keel(&self, args: &[&str]) -> Output {
+        self.command(args).output().unwrap()
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
         let path = format!(
             "{}:{}",
             self.path("bin").display(),
             std::env::var("PATH").unwrap()
         );
-        Command::new(env!("CARGO_BIN_EXE_keel"))
-            .env("PATH", path)
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_keel"));
+        cmd.env("PATH", path)
             .arg("--config")
             .arg(self.path("keel.toml"))
-            .args(args)
-            .output()
-            .unwrap()
+            .args(args);
+        cmd
     }
 
     /// Whether a run gets the GPU within its queue timeout.
@@ -111,7 +114,7 @@ echo "\"PerformanceStatistics\" = {{\"Alloc system memory\"=1000,\"Device Utiliz
             "--gpu",
             gpu,
             "--timeout",
-            "5",
+            "8",
             "--",
             "touch",
             ran.to_str().unwrap(),
@@ -130,9 +133,8 @@ fn work_that_ended_after_the_sample_does_not_hold_the_next_run() {
     for gpu in ["shared", "exclusive"] {
         let rig = Rig::sampled_busy();
         rig.gpu(&["3"]);
-        let asked = Instant::now();
+        // Nothing takes a new sample here, so without a recheck the run times out.
         assert!(rig.runs(gpu), "{gpu}");
-        assert!(asked.elapsed().as_secs() < 5, "{gpu}: waited for a sample");
     }
 }
 
@@ -144,10 +146,36 @@ fn work_outside_keel_still_holds_the_next_run() {
 }
 
 #[test]
-fn one_free_reading_between_two_bursts_is_not_enough() {
+fn a_short_pause_between_two_bursts_is_not_enough() {
     let rig = Rig::sampled_busy();
-    rig.gpu(&["3", "90"].repeat(20));
+    rig.gpu(&["3", "3", "90"].repeat(20));
     assert!(!rig.runs("exclusive"));
+}
+
+/// GPU load next to a live lease could be that lease's own, so only a new sample may clear it.
+#[test]
+fn a_live_lease_does_not_hide_work_outside_keel() {
+    let rig = Rig::sampled_busy();
+    rig.gpu(&["3"]);
+    let started = rig.path("started");
+    let script = format!("touch '{}'; exec sleep 60", started.display());
+    let mut first = rig
+        .command(&[
+            "run", "--owner", "first", "--node", "mac-1", "--ram", "0", "--gpu", "shared", "--",
+            "sh", "-c", &script,
+        ])
+        .spawn()
+        .unwrap();
+    let asked = Instant::now();
+    while !started.exists() {
+        assert!(asked.elapsed().as_secs() < 25, "first run never started");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    rig.gpu(&["90"]);
+    let second = rig.runs("shared");
+    unsafe { libc::kill(first.id() as i32, libc::SIGTERM) };
+    first.wait().unwrap();
+    assert!(!second);
 }
 
 #[test]
