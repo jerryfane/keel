@@ -2900,7 +2900,19 @@ mod metal_alloc_slack_tests {
 
     #[test]
     fn a_missing_value_counts_as_in_use_only_where_it_decides() {
-        let lease = ActiveLeaseSummary::default();
+        let lease = ActiveLeaseSummary {
+            target: "studio".into(),
+            owner: "test".into(),
+            source: "flock".into(),
+            gpu_mode: GpuMode::Exclusive,
+            ram_gb: 1.0,
+            pid: None,
+            child_pid: None,
+            active_pids: Vec::new(),
+            lease_id: None,
+            cmd_hint: None,
+            waiting_tickets: 0,
+        };
         let reason = |lease, load, memory, baseline, service| {
             detect_mac_external_gpu_apps_impl(
                 "",
