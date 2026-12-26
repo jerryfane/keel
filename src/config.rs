@@ -610,7 +610,7 @@ pub struct KeelConfig {
     /// Optional path to a read-only `keel.macserve-view/1` JSON snapshot.
     pub macserve_view_path: Option<PathBuf>,
     /// Optional path to a read-only `fleetup.batch-view/1` JSON snapshot of servers that another
-    /// scheduler books. Keel only shows them.
+    /// scheduler books. Keel only shows them; see `docs/batch-view.md`.
     pub batch_view_path: Option<PathBuf>,
     pub private_caller_patterns: Vec<String>,
     pub gpu_process_hints: Vec<String>,

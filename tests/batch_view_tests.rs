@@ -215,7 +215,7 @@ fn page_marks_the_servers_as_managed_elsewhere_and_tokens_as_not_measured() {
         "&lt;b&gt;netcup",
         "12 CPUs, use unknown",
         "not measured",
-        "Last 7 days: no runs recorded",
+        "Last 7 days: no direct runs recorded",
     ] {
         assert!(html.contains(want), "{want} missing");
     }

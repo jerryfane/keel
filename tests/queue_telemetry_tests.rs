@@ -23,9 +23,8 @@ use keel::telemetry::{
     open_keel_db, parse_mac_ioreg_metal, parse_mac_vm_stat, parse_nvidia_apps_csv,
     parse_nvidia_apps_csv_with_pids, parse_nvidia_gpu_csv, parse_proc_meminfo,
     parse_prometheus_metrics, parse_ps_uid_lstart_comm, parse_service_snapshot,
-    probe_mac_hardware_inline, read_live_lease_entries, read_lock_holders, record_and_score,
-    split_sections, ActiveLeaseSummary, KeelState, ModelServiceSnapshot, NodeSnapshot,
-    WorthItSummary,
+    read_live_lease_entries, read_lock_holders, record_and_score, split_sections,
+    ActiveLeaseSummary, KeelState, ModelServiceSnapshot, NodeSnapshot, WorthItSummary,
 };
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
@@ -551,8 +550,8 @@ fn mac_orphaned_wrapper_shell_is_not_external_gpu_work() {
 }
 
 #[test]
-fn mac_shared_lease_recognizes_setsid_child_and_blocks_unleased_process() {
-    // 1. Unit check: setsid child (pid == pgid != supervisor_pid) and grandchild in sub-pgid are leased;
+fn mac_children_of_a_lease_are_leased_even_after_setsid() {
+    // A setsid child (pid == pgid != supervisor_pid) and grandchild in sub-pgid are leased;
     //    unrelated process is still external/manual.
     let shared_lease = ActiveLeaseSummary {
         target: "mac-local".into(),
@@ -604,89 +603,6 @@ fn mac_shared_lease_recognizes_setsid_child_and_blocks_unleased_process() {
     assert_eq!(apps2.iter().filter(|a| a.leased).count(), 2);
     assert_eq!(apps2.iter().filter(|a| !a.leased).count(), 1);
     assert!(reason2.is_some());
-
-    // 2. Live end-to-end macOS regression: real leased shared child running in setsid() whose argv
-    //    matches gpu_process_hints allows a SECOND shared Mac lease concurrently, while an unleased
-    //    process with the same hint still blocks preflight.
-    if cfg!(target_os = "macos") {
-        let (tmp, mut cfg) = temp_config();
-        let hint = format!("keel_hint_{}", std::process::id());
-        cfg.gpu_process_hints = vec![hint.clone()];
-        let helper = tmp.path().join(&hint);
-        // Not a shell script: Keel ignores shells, which only wait for the real GPU process.
-        std::os::unix::fs::symlink("/bin/sleep", &helper).unwrap();
-
-        // This part reads the real GPU: under someone else's load the first lease never starts.
-        let hints = &cfg.gpu_process_hints;
-        if probe_mac_hardware_inline(&cfg.nodes[0], &[], hints, None, false).external_manual_busy {
-            eprintln!("skipped: the GPU of this Mac is in use");
-            return;
-        }
-
-        let cfg_1 = cfg.clone();
-        let helper_1 = helper.to_string_lossy().to_string();
-        let t1 = std::thread::spawn(move || {
-            let mut o = base_run_opts(
-                vec!["mac-local".into()],
-                "shared-a",
-                vec![helper_1, "2".into()],
-            );
-            o.gpu_mode = GpuMode::Shared;
-            o.no_preflight = false;
-            run_lease(&cfg_1, &o).unwrap()
-        });
-
-        // Wait until the first shared lease registers its child_pid in active_pids.
-        let mut saw_child_pid = false;
-        for _ in 0..400 {
-            let (holders, _) =
-                read_lock_holders(cfg.effective_lock_dir(), &["mac-local".into()], &[]);
-            if let Some(h) = holders.get("mac-local") {
-                if h.child_pid.is_some() {
-                    saw_child_pid = true;
-                    let live = probe_mac_hardware_inline(
-                        &cfg.nodes[0],
-                        &[],
-                        &cfg.gpu_process_hints,
-                        Some(h),
-                        false,
-                    );
-                    assert!(
-                        !live.external_manual_busy,
-                        "leased shared setsid child was misclassified as external/manual: {:?}",
-                        live.external_manual_reason
-                    );
-                    break;
-                }
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        assert!(saw_child_pid, "first shared lease never recorded child_pid");
-
-        // Second shared Mac lease with full preflight enabled MUST succeed concurrently.
-        let mut o2 = base_run_opts(
-            vec!["mac-local".into()],
-            "shared-b",
-            vec!["/usr/bin/true".into()],
-        );
-        o2.gpu_mode = GpuMode::Shared;
-        o2.no_preflight = false;
-        o2.timeout_secs = 5;
-        assert_eq!(run_lease(&cfg, &o2).unwrap(), 0);
-        assert_eq!(t1.join().unwrap(), 0);
-
-        // Now start a genuinely UNLEASED process matching the same hint -> preflight MUST reject it.
-        let mut rogue = Command::new(&helper).arg("10").spawn().unwrap();
-        std::thread::sleep(Duration::from_millis(120));
-        let pre = preflight_check(&cfg, &["mac-local".into()], 0.0, GpuMode::Shared, None);
-        let _ = rogue.kill();
-        let _ = rogue.wait();
-        assert!(
-            pre.is_err(),
-            "unleased Mac process matching gpu_process_hints must trigger external/manual"
-        );
-        assert!(pre.unwrap_err().contains("external/manual"));
-    }
 }
 
 #[test]

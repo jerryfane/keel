@@ -2,7 +2,7 @@
 //!
 //! Keel shows these machines and books nothing on them. The file is written elsewhere and copied
 //! here; a missing, invalid, or stale file (or host sample) is reported as `unknown`, and a value
-//! that was not sent stays absent instead of becoming 0.
+//! that was not sent stays absent instead of becoming 0. The file format is in `docs/batch-view.md`.
 
 use crate::config::KeelConfig;
 use crate::macserve_view::{expand_tilde, parse_rfc3339_epoch, read_bounded, sanitize_short};
@@ -14,7 +14,6 @@ pub const BATCH_VIEW_SCHEMA: &str = "fleetup.batch-view/1";
 pub const MAX_FRESH_SECS: i64 = 600;
 /// Clocks of the two machines may differ a little; more than this is not a usable time.
 const MAX_AHEAD_SECS: i64 = 60;
-const MAX_HOSTS: usize = 16;
 
 #[derive(Deserialize)]
 struct RawHost {
@@ -160,7 +159,6 @@ pub fn parse_view(text: &str, now_epoch: i64) -> BatchView {
             .hosts
             .into_iter()
             .filter_map(|host| host_view(host, now_epoch))
-            .take(MAX_HOSTS)
             .collect(),
     }
 }

@@ -137,6 +137,8 @@ pub struct WorthItSummary {
     pub coverage_hours: f64,
     /// Generated tokens; `None` when no service reported a token counter twice in the window, so
     /// nothing was measured.
+    /// Builds from before 25 December 2026 cannot read a null here, so after an update or a
+    /// rollback restart `keel collect`, `keel daemon` and `keel web` together.
     pub tokens_24h: Option<u64>,
     pub cache_hit_pct_24h: Option<f64>,
     pub total_idle_ram_gb_hours_24h: f64,
@@ -562,6 +564,21 @@ pub fn parse_mac_vm_stat(vm_stat_out: &str, total_bytes: u64) -> Option<(f64, f6
         bytes_to_gb(used_bytes),
         bytes_to_gb(total_bytes.saturating_sub(used_bytes)),
     ))
+}
+
+/// What `detect` finds in the process list. `ps` lists at least itself, so without any line it
+/// failed: work outside Keel would go unseen, and the GPU counts as in use.
+fn external_work_in(
+    ps_out: Option<&str>,
+    detect: impl FnOnce(&str) -> (Vec<ComputeApp>, Option<String>),
+) -> (Vec<ComputeApp>, Option<String>) {
+    match ps_out.filter(|out| !out.trim().is_empty()) {
+        Some(out) => detect(out),
+        None => (
+            Vec::new(),
+            Some("external/manual GPU use unknown: cannot list processes".into()),
+        ),
+    }
 }
 
 pub fn parse_mac_ioreg_metal(ioreg_out: &str) -> (Option<f64>, Option<f64>) {
@@ -1444,22 +1461,23 @@ pub fn probe_mac_hardware_inline(
     let (gpu_util, metal_alloc) = parse_mac_ioreg_metal(
         &run_stdout("ioreg", &["-r", "-d", "1", "-c", "IOAccelerator"]).unwrap_or_default(),
     );
-    let ps_out =
-        run_stdout("/bin/ps", &["-axo", "pid=,ppid=,pgid=,rss=,args="]).unwrap_or_default();
-    let (apps, ext_reason) = detect_mac_external_gpu_apps_impl(
-        &ps_out,
-        true,
-        resident_patterns,
-        gpu_hints,
-        lease,
-        gpu_util,
-        metal_alloc,
-        node_cfg.resident_baseline_gb,
-        node_cfg
-            .metal_alloc_slack_gb
-            .unwrap_or(DEFAULT_METAL_ALLOC_SLACK_GB),
-        any_service_running,
-    );
+    let ps_out = run_stdout("/bin/ps", &["-axo", "pid=,ppid=,pgid=,rss=,args="]);
+    let (apps, ext_reason) = external_work_in(ps_out.as_deref(), |ps_out| {
+        detect_mac_external_gpu_apps_impl(
+            ps_out,
+            true,
+            resident_patterns,
+            gpu_hints,
+            lease,
+            gpu_util,
+            metal_alloc,
+            node_cfg.resident_baseline_gb,
+            node_cfg
+                .metal_alloc_slack_gb
+                .unwrap_or(DEFAULT_METAL_ALLOC_SLACK_GB),
+            any_service_running,
+        )
+    });
     let effective_total = node_cfg
         .ram_total_gb
         .filter(|v| v.is_finite() && *v > 0.0)
@@ -1468,8 +1486,7 @@ pub fn probe_mac_hardware_inline(
         (Some(a), Some(t)) => Some(a.min(t)),
         (a, _) => a,
     };
-    // `ps` lists at least itself: no output means it failed, and work outside Keel goes unseen.
-    let reachable = effective_total.is_some() && effective_avail.is_some() && !ps_out.is_empty();
+    let reachable = effective_total.is_some() && effective_avail.is_some();
     NodeSnapshot {
         name: node_cfg.name.clone(),
         lock_target: node_cfg.lock_target.clone(),
@@ -2874,5 +2891,13 @@ mod metal_alloc_slack_tests {
         )
         .1;
         assert!(r.is_some());
+    }
+
+    #[test]
+    fn without_a_process_list_the_gpu_counts_as_in_use() {
+        let idle = |_: &str| (Vec::new(), None);
+        assert!(external_work_in(None, idle).1.is_some());
+        assert!(external_work_in(Some("\n"), idle).1.is_some());
+        assert_eq!(external_work_in(Some("1 0 1 9 init"), idle).1, None);
     }
 }
