@@ -19,7 +19,6 @@ impl Rig {
         };
         let root = rig.tmp.path().display().to_string();
         let hint = rig.worker();
-        let hint = hint.file_name().unwrap().to_str().unwrap();
         fs::write(
             rig.path("keel.toml"),
             format!(
@@ -70,10 +69,10 @@ echo "\"PerformanceStatistics\" = {{\"Alloc system memory\"=1000,\"Device Utiliz
         rig
     }
 
-    /// A program that counts as GPU work by its name, which no other test uses.
-    fn worker(&self) -> PathBuf {
+    /// A word in the command line that marks GPU work and that no other test uses.
+    fn worker(&self) -> String {
         let unique = self.tmp.path().file_name().unwrap().to_str().unwrap();
-        self.path(&format!("worker{unique}"))
+        format!("worker{unique}")
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -142,13 +141,12 @@ echo "\"PerformanceStatistics\" = {{\"Alloc system memory\"=1000,\"Device Utiliz
 #[test]
 fn only_a_worker_without_a_lease_counts_as_outside_work() {
     let rig = Rig::sampled_busy();
-    // A real program: Keel ignores shells, also when a script has the name it looks for.
-    std::os::unix::fs::symlink("/bin/sleep", rig.worker()).unwrap();
+    let worker = ["perl", "-e", "sleep 300", &rig.worker()];
     rig.gpu(&["3"]);
-    let worker = rig.worker().display().to_string();
     let mut first = rig
         .command(&["run", "--owner", "first", "--node", "mac-1", "--ram", "0"])
-        .args(["--gpu", "shared", "--timeout", "30", "--", &worker, "300"])
+        .args(["--gpu", "shared", "--timeout", "30", "--"])
+        .args(worker)
         .spawn()
         .unwrap();
     let sample = || {
@@ -171,7 +169,7 @@ fn only_a_worker_without_a_lease_counts_as_outside_work() {
     first.wait().unwrap();
     assert!(shared, "the second run did not get the shared GPU");
 
-    let mut outside = Command::new(rig.worker()).arg("300").spawn().unwrap();
+    let mut outside = Command::new(worker[0]).args(&worker[1..]).spawn().unwrap();
     let node = sample();
     let ran = rig.runs("shared");
     outside.kill().unwrap();
