@@ -613,9 +613,15 @@ fn mac_shared_lease_recognizes_setsid_child_and_blocks_unleased_process() {
         let hint = format!("keel_hint_{}", std::process::id());
         cfg.gpu_process_hints = vec![hint.clone()];
         let helper = tmp.path().join(&hint);
-        fs::write(&helper, "#!/bin/sh\n/bin/sleep \"$1\"\n").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+        // Not a shell script: Keel ignores shells, which only wait for the real GPU process.
+        std::os::unix::fs::symlink("/bin/sleep", &helper).unwrap();
+
+        // This part reads the real GPU: under someone else's load the first lease never starts.
+        let hints = &cfg.gpu_process_hints;
+        if probe_mac_hardware_inline(&cfg.nodes[0], &[], hints, None, false).external_manual_busy {
+            eprintln!("skipped: the GPU of this Mac is in use");
+            return;
+        }
 
         let cfg_1 = cfg.clone();
         let helper_1 = helper.to_string_lossy().to_string();
@@ -632,7 +638,7 @@ fn mac_shared_lease_recognizes_setsid_child_and_blocks_unleased_process() {
 
         // Wait until the first shared lease registers its child_pid in active_pids.
         let mut saw_child_pid = false;
-        for _ in 0..40 {
+        for _ in 0..400 {
             let (holders, _) =
                 read_lock_holders(cfg.effective_lock_dir(), &["mac-local".into()], &[]);
             if let Some(h) = holders.get("mac-local") {

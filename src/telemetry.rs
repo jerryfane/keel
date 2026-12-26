@@ -1468,7 +1468,8 @@ pub fn probe_mac_hardware_inline(
         (Some(a), Some(t)) => Some(a.min(t)),
         (a, _) => a,
     };
-    let reachable = effective_total.is_some() && effective_avail.is_some();
+    // `ps` lists at least itself: no output means it failed, and work outside Keel goes unseen.
+    let reachable = effective_total.is_some() && effective_avail.is_some() && !ps_out.is_empty();
     NodeSnapshot {
         name: node_cfg.name.clone(),
         lock_target: node_cfg.lock_target.clone(),
