@@ -11,7 +11,7 @@ Dates and hours are Dubai time, whatever the viewer's own time zone.
 
 - **In use**: time with at least one Keel run or CI job running. Overlapping runs count once.
 - **Graphics busy**: time with a graphics load of 10 % or more. Drawing the screen stays below that.
-- **Hours of a project**: the sum of its run times, so parallel runs add up and can exceed the clock.
+- **Hours of a project**: time with at least one of its runs going on; the hint also gives the sum.
 - **Wait**: from asking to starting. The reason of a wait is recorded by `keel run` since this version;
   older runs show the runs that were active meanwhile, marked as an estimate.
 - **Probably until**: the usual (median) duration of the same job, never a promise.

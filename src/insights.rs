@@ -351,8 +351,7 @@ fn report(cfg: &KeelConfig, hours: u32) -> Report {
             found
                 .receipts
                 .iter()
-                .filter_map(|(r, alive)| keel_run(r, *alive, private))
-                .filter(reaches),
+                .filter_map(|(r, alive)| keel_run(r, *alive, private)),
         );
     }
     if let Some(path) = &cfg.ci_runs_path {

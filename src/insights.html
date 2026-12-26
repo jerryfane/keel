@@ -294,8 +294,8 @@ function renderNow() {
   } else if (now.outside) {
     head = 'Busy: someone uses the graphics without telling Keel'; sub = 'Keel cannot know until when.';
   } else if (keel.length) {
-    const heavy = now.gpu_pct >= 50;
-    head = heavy ? `Busy: ${list(keel.map(r => r.project))} ${new Set(keel.map(r => r.project)).size === 1 ? 'uses' : 'use'} the graphics` : 'Free for more work';
+    const heavy = now.gpu_pct >= 50, on = [...new Set(keel.filter(r => r.gpu !== 'none').map(r => r.project))];
+    head = !heavy ? 'Free for more work' : on.length ? `Busy: ${list(on)} ${on.length === 1 ? 'uses' : 'use'} the graphics` : 'Busy: the graphics are in use';
     sub = heavy ? 'Work without graphics can still run next to it.' : `${list(keel.map(r => r.project))} ${keel.length === 1 ? 'runs' : 'run'} something that leaves room for others.`;
   } else if (ci.paused) {
     head = 'Free, CI is paused' + (ci.reserved_until ? ` until ${clock(ci.reserved_until)}` : '');
