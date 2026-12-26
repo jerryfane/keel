@@ -12,7 +12,7 @@ use crate::memory;
 pub use crate::notify::NotifyHook;
 use crate::notify::{self, NoticeContext};
 use crate::receipts::{
-    self, EndReason, Ended, Ending, NewReceipt, ReceiptWriter, Release, Request,
+    self, EndReason, Ended, Ending, NewReceipt, ReceiptWriter, Release, Request, WaitLog,
 };
 pub use crate::scheduler::{
     check_pause_window_fit, decide, decide_single_request, effective_priority, verify_ram_budget,
@@ -2231,6 +2231,7 @@ fn acquire_loop(
     prep: &PreparedRun,
     layouts: &[TargetLayout],
     tickets: &[HeldTicket],
+    waits: &mut WaitLog,
 ) -> Result<AcquiredLease, AcquireExit> {
     let deadline =
         (prep.timeout_secs > 0).then(|| Instant::now() + Duration::from_secs(prep.timeout_secs));
@@ -2246,6 +2247,7 @@ fn acquire_loop(
             AcquireOutcome::Wait { reason, backoff } => {
                 if reason != last_reason {
                     eprintln!("[keel] {}: waiting ({reason})", prep.lease_id);
+                    waits.held_by(&reason);
                     last_reason = reason;
                     consecutive_same_wait = 0;
                 } else {
@@ -2274,6 +2276,7 @@ fn acquire_auto(
     prep: &mut PreparedRun,
     layouts: &mut Vec<TargetLayout>,
     tickets: &mut Vec<HeldTicket>,
+    waits: &mut WaitLog,
 ) -> Result<AcquiredLease, AcquireExit> {
     let deadline =
         (prep.timeout_secs > 0).then(|| Instant::now() + Duration::from_secs(prep.timeout_secs));
@@ -2372,6 +2375,7 @@ fn acquire_auto(
             .join("; ");
         if summary != last_summary {
             eprintln!("[keel] {}: waiting ({summary})", prep.lease_id);
+            waits.held_by(&summary);
             last_summary = summary;
         }
         let wake = next_try.iter().min().copied().unwrap_or_else(Instant::now);
@@ -3196,11 +3200,15 @@ fn run_lease_inner(
         }
     };
 
+    let mut waits = WaitLog::default();
     let acquired = if prep.auto_place {
-        acquire_auto(cfg, &mut prep, &mut layouts, &mut tickets)
+        acquire_auto(cfg, &mut prep, &mut layouts, &mut tickets, &mut waits)
     } else {
-        acquire_loop(cfg, &prep, &layouts, &tickets)
+        acquire_loop(cfg, &prep, &layouts, &tickets, &mut waits)
     };
+    if let Some(r) = &mut receipt {
+        r.waited_for(waits.longest());
+    }
     let acquired = match acquired {
         Ok(a) => a,
         // Leave the queue before reporting, so the job never shows as both queued and closed.

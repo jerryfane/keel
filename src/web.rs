@@ -2,6 +2,7 @@ use crate::batch_view::{self, BatchView};
 use crate::config::{mask_caller_label, KeelConfig, Priority};
 use crate::console::{node_owner, render_console, ConsoleView};
 use crate::gateway::{LatencyPercentiles, PriorityCounts};
+use crate::insights;
 use crate::macserve_view::{self, MacserveViewSnapshot};
 use crate::queue::{list_queue, GpuMode, QueueViewEntry};
 use crate::receipts::{self, WeekSummary};
@@ -547,7 +548,7 @@ fn cached_history(db_path: &Path, hours: u32) -> Option<Arc<WebHistoryResponse>>
     Some(hist)
 }
 
-/// The live console page served at `/`.
+/// The live console page served at `/console`, and at `/` for several machines.
 fn render_live_console(cfg: &KeelConfig, hours: u32) -> String {
     let state = load_web_state(cfg);
     let history = cached_history(&cfg.db_path(), hours);
@@ -652,7 +653,7 @@ fn load_web_state(cfg: &KeelConfig) -> WebStateResponse {
 // Read-Only SQLite History Query & Downsampling
 // ---------------------------------------------------------------------------
 
-fn open_db_read_only(db_path: &Path) -> Result<Option<Connection>, String> {
+pub(crate) fn open_db_read_only(db_path: &Path) -> Result<Option<Connection>, String> {
     if !db_path.is_file() {
         return Ok(None);
     }
@@ -954,7 +955,37 @@ async fn handle_web_request(
     let query = req.uri().query().map(str::to_string);
 
     match path {
-        "/" | "/index.html" => {
+        "/" | "/index.html" if cfg.nodes.len() == 1 => Ok(build_response(
+            StatusCode::OK,
+            "text/html; charset=utf-8",
+            "no-store",
+            Bytes::from_static(insights::PAGE.as_bytes()),
+            is_head,
+            false,
+        )),
+        "/data" => {
+            let cfg_c = Arc::clone(&cfg);
+            let res = tokio::task::spawn_blocking(move || {
+                insights::data_json(&cfg_c, query.as_deref(), &load_web_state(&cfg_c))
+            })
+            .await;
+            let (status, json) = match res {
+                Ok(json) => (StatusCode::OK, Bytes::from(json)),
+                Err(_) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Bytes::from_static(br#"{"error":"failed reading the records"}"#),
+                ),
+            };
+            Ok(build_response(
+                status,
+                "application/json; charset=utf-8",
+                "no-store",
+                json,
+                is_head,
+                false,
+            ))
+        }
+        "/" | "/index.html" | "/console" => {
             let hours = parse_hours_param(query.as_deref());
             let cfg_c = Arc::clone(&cfg);
             let res = tokio::task::spawn_blocking(move || render_live_console(&cfg_c, hours)).await;
