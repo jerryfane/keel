@@ -579,25 +579,24 @@ fn external_work_in(
     }
 }
 
+/// GPU load in percent and allocated Metal memory in GB; the highest of each with several GPUs.
+/// Older Macs also have a `PerformanceStatisticsAccum` line, which does not show the load now.
 pub fn parse_mac_ioreg_metal(ioreg_out: &str) -> (Option<f64>, Option<f64>) {
-    for line in ioreg_out.lines() {
-        if line.contains("PerformanceStatistics") {
-            let extract = |key: &str| -> Option<u64> {
-                let pos = line.find(key)?;
-                line[pos + key.len()..]
-                    .chars()
-                    .take_while(|c| c.is_ascii_digit())
-                    .collect::<String>()
-                    .parse()
-                    .ok()
-            };
-            return (
-                extract("\"Device Utilization %\"=").map(|v| v as f64),
-                extract("\"Alloc system memory\"=").map(bytes_to_gb),
-            );
-        }
-    }
-    (None, None)
+    let highest = |key: &str| -> Option<u64> {
+        ioreg_out
+            .lines()
+            .filter(|line| line.contains("\"PerformanceStatistics\""))
+            .filter_map(|line| {
+                let value = &line[line.find(key)? + key.len()..];
+                let end = value.find(|c: char| !c.is_ascii_digit())?;
+                value[..end].parse().ok()
+            })
+            .max()
+    };
+    (
+        highest("\"Device Utilization %\"=").map(|v| v as f64),
+        highest("\"Alloc system memory\"=").map(bytes_to_gb),
+    )
 }
 
 pub fn parse_proc_meminfo(meminfo: &str) -> Option<(f64, f64, f64)> {
@@ -1235,28 +1234,31 @@ fn detect_mac_external_gpu_apps_impl(
             )),
         );
     }
-    // A value that decides here and could not be read counts as in use. Some Macs never report
-    // the memory; it decides only with a baseline.
+    // Next to a lease, load and memory say nothing about work outside Keel. The load does not
+    // either while a service runs, and the memory only does with a baseline: some Macs never
+    // report it.
+    let load_decides = lease.is_none() && !any_mac_service_running;
+    let memory_decides = lease.is_none() && resident_baseline_gb > 0.0;
+    let load = gpu_util_pct.filter(|&u| load_decides && u >= 35.0);
+    let memory =
+        metal_alloc_gb.filter(|&a| memory_decides && a > resident_baseline_gb + alloc_slack_gb);
+    // What was seen comes first; a deciding value that could not be read counts as in use.
     let unread = |what: &str| format!("external/manual GPU use unknown: cannot read its {what}");
-    let mut reason = None;
-    if lease.is_none() && !any_mac_service_running {
-        reason = match gpu_util_pct {
-            None => Some(unread("load")),
-            Some(util) if util >= 35.0 => Some(format!(
-                "external/manual GPU utilization {util:.0}% (no active lease)"
-            )),
-            Some(_) => None,
-        };
-    }
-    if lease.is_none() && reason.is_none() && resident_baseline_gb > 0.0 {
-        reason = match metal_alloc_gb {
-            None => Some(unread("memory")),
-            Some(alloc) if alloc > resident_baseline_gb + alloc_slack_gb => Some(format!(
-                "external/manual GPU memory {alloc:.1} GB above baseline {resident_baseline_gb:.0} GB"
-            )),
-            Some(_) => None,
-        };
-    }
+    let reason = if let Some(util) = load {
+        Some(format!(
+            "external/manual GPU utilization {util:.0}% (no active lease)"
+        ))
+    } else if let Some(alloc) = memory {
+        Some(format!(
+            "external/manual GPU memory {alloc:.1} GB above baseline {resident_baseline_gb:.0} GB"
+        ))
+    } else if load_decides && gpu_util_pct.is_none() {
+        Some(unread("load"))
+    } else if memory_decides && metal_alloc_gb.is_none() {
+        Some(unread("memory"))
+    } else {
+        None
+    };
     (apps, reason)
 }
 
@@ -2894,6 +2896,43 @@ mod metal_alloc_slack_tests {
         )
         .1;
         assert!(r.is_some());
+    }
+
+    #[test]
+    fn a_missing_value_counts_as_in_use_only_where_it_decides() {
+        let lease = ActiveLeaseSummary::default();
+        let reason = |lease, load, memory, baseline, service| {
+            detect_mac_external_gpu_apps_impl(
+                "",
+                true,
+                &[],
+                &[],
+                lease,
+                load,
+                memory,
+                baseline,
+                40.0,
+                service,
+            )
+            .1
+            .unwrap_or_default()
+        };
+        let few = Some(1.0);
+        assert!(reason(None, None, few, 32.0, false).contains("cannot read its load"));
+        assert!(reason(None, few, None, 32.0, false).contains("cannot read its memory"));
+        assert!(reason(None, None, Some(200.0), 32.0, false).contains("200.0 GB"));
+        assert_eq!(reason(None, None, few, 32.0, true), "");
+        assert_eq!(reason(None, few, None, 0.0, false), "");
+        assert_eq!(reason(Some(&lease), None, None, 32.0, false), "");
+    }
+
+    #[test]
+    fn the_load_of_an_older_mac_is_the_present_one_of_its_busiest_gpu() {
+        let ioreg = r#"
+      "PerformanceStatisticsAccum" = {"Device Utilization %"=7}
+      "PerformanceStatistics" = {"Device Utilization %"=100}
+      "PerformanceStatistics" = {"Device Utilization %"=3}"#;
+        assert_eq!(parse_mac_ioreg_metal(ioreg), (Some(100.0), None));
     }
 
     #[test]
