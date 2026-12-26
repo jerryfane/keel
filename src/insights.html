@@ -235,6 +235,8 @@ function union(list, a, b) {
 }
 const waitOf = r => r.start != null ? r.start - r.asked : r.end != null ? r.end - r.asked : r.result === 'waiting' ? epoch() - r.asked : null;
 const mine = () => project ? runs.filter(r => r.project === project) : runs;
+// Runs are counted by when they were asked for; their hours count wherever they fall.
+const askedIn = (list, a, b) => list.filter(r => r.asked >= a && r.asked < b);
 const during = (list, a, b) => list.filter(r => r.asked < b && (r.start != null ? endOf(r) : r.end ?? epoch()) > a);
 /** From when on any kind of run is recorded, and from when on all kinds are. */
 const runsKnown = () => { const v = [rep.since.keel, rep.since.ci].filter(v => v != null); return v.length ? [Math.min(...v), Math.max(...v)] : [rep.to, rep.to]; };
@@ -325,7 +327,7 @@ function renderKpis() {
   const card = (label, value, note, tip) => h('div', { class: 'card' }, h('div', { class: 'k-l' }, h('span', { tip }, label)), h('div', { class: 'k-v' }, value), h('div', { class: 'k-n' }, note));
   const used = union(all, from, b), usedBefore = union(all, a - len, a);
   const share = b > from ? used / (b - from) : 0;
-  const started = cur.filter(r => r.asked >= a), startedBefore = all.filter(r => r.asked >= a - len && r.asked < a);
+  const started = askedIn(cur, a, b), startedBefore = askedIn(all, a - len, a);
   const cards = [card(project ? 'In use by ' + project : 'In use', b > from ? `${hrs(used)}, ${pct(share)}` : 'no records', change(used, usedBefore, hrs),
     partial + `Time in which ${who} had at least one run or CI job going. Work that is not booked anywhere is not counted.`)];
   if (project) {
@@ -342,7 +344,7 @@ function renderKpis() {
   cards.push(card('Usual wait', w.length ? dur(quant(w.map(x => x.wait), .5)) : 'no runs', w.length ? `Longest ${dur(w[w.length - 1].wait)}` : '', partial + 'Half of the runs waited shorter than this, half longer.'));
   put('kpis', cards);
 }
-const waitsIn = (a, b) => mine().filter(r => r.asked >= a && r.asked < b && r.result !== 'unknown').map(run => ({ run, wait: Math.max(0, waitOf(run) ?? 0) })).sort((x, y) => x.wait - y.wait);
+const waitsIn = (a, b) => askedIn(mine(), a, b).filter(r => r.result !== 'unknown').map(run => ({ run, wait: Math.max(0, waitOf(run) ?? 0) })).sort((x, y) => x.wait - y.wait);
 
 // ---- the large chart ----
 let geo = null, drawn = () => {};
@@ -523,7 +525,7 @@ function setUpChart() {
     if (px >= geo.L - 4) mark(geo.t(px), true, e.clientY + 18);
   });
   box.addEventListener('pointercancel', () => { down = null; if (geo) geo.sel.setAttribute('visibility', 'hidden'); });
-  box.addEventListener('pointerleave', () => { if (!pinned && !down) { marker = null; hideTip(); } });
+  box.addEventListener('pointerleave', () => { mouse = null; last = ''; if (!pinned && !down) { marker = null; hideTip(); } });
   box.addEventListener('dblclick', () => view && setView(null));
   box.addEventListener('keydown', e => {
     if (!geo) return;
@@ -552,12 +554,12 @@ function renderWho() {
   for (const r of during(runs, a, b)) { if (!by.has(r.project)) by.set(r.project, []); by.get(r.project).push(r); }
   const rows = [...by].map(([name, list]) => {
     const keel = union(list.filter(r => r.source === 'keel'), a, b), ci = union(list.filter(r => r.source === 'ci'), a, b);
-    return { name, n: list.filter(r => r.asked >= a).length, keel, ci, all: union(list, a, b), added: sum(list.map(r => clip(r, a, b))) };
+    return { name, n: askedIn(list, a, b).length, keel, ci, all: union(list, a, b), added: sum(list.map(r => clip(r, a, b))) };
   }).sort((p, q) => q.all - p.all || q.n - p.n), most = Math.max(1, ...rows.map(r => r.keel + r.ci));
   if (!rows.length) return put('who', h('p', { class: 'meta' }, 'No runs in this time.'));
   put('who', h('div', { class: 'rows' }, rows.map(r => h('button', { class: 'use', 'aria-pressed': project === r.name, tip: `CI jobs ${hrs(r.ci)}, Keel runs ${hrs(r.keel)}. All its runs added up: ${hrs(r.added)}.`, style: { textDecoration: 'none', cursor: 'pointer' }, on: { click: () => setProject(r.name) } },
     h('b', {}, r.name), h('span', { class: 'track' }, r.keel > 0 && h('i', { style: { width: r.keel / most * 100 + '%' } }), r.ci > 0 && h('i', { class: 'ci', style: { width: r.ci / most * 100 + '%' } })),
-    h('span', { class: 'v' }, hrs(r.all), ' ', h('small', {}, r.n ? count(r.n, 'run') : 'begun before'))))),
+    h('span', { class: 'v' }, hrs(r.all), ' ', h('small', {}, r.n ? count(r.n, 'run') : 'asked before'))))),
     h('div', { class: 'legend' }, h('span', {}, h('i', { class: 'b', style: { background: 'var(--ok)' } }), 'Keel runs'), h('span', {}, h('i', { class: 'b', style: { background: 'var(--ci)' } }), 'CI jobs')));
 }
 
@@ -607,11 +609,14 @@ function renderHeat() {
 
 // ---- 6. what is lost ----
 function renderLost() {
-  const [a, b] = span(), list = during(mine(), a, b).filter(r => r.asked >= a), bad = list.filter(r => ['failed', 'timeout', 'refused', 'stopped'].includes(r.result)), out = [];
+  const [a, b] = span(), list = during(mine(), a, b), bad = list.filter(r => ['failed', 'timeout', 'refused', 'stopped'].includes(r.result)), out = [];
   const lost = sum(bad.map(r => clip(r, a, b))), whole = sum(list.map(r => clip(r, a, b)));
+  const n = askedIn(list, a, b).length, badNow = askedIn(bad, a, b).length, badBefore = bad.length - badNow;
+  const failed = badNow ? `${badNow} of ${count(n, 'run')} failed or were stopped` + (badBefore ? `, and ${badBefore} asked for before this time` : '')
+    : `${count(badBefore, 'run')} asked for before this time failed or ${badBefore === 1 ? 'was' : 'were'} stopped`;
   const groups = new Map();
   for (const r of bad) { const k = r.project + '|' + title(r) + '|' + r.result, g = groups.get(k) || { r, n: 0, t: 0 }; g.n++; g.t += clip(r, a, b); if (r.asked >= g.r.asked) g.r = r; groups.set(k, g); }
-  out.push(h('p', { class: 'answer' }, bad.length ? `${bad.length} of ${count(list.length, 'run')} failed or were stopped. They used ${hrs(lost)} of run time` + (whole ? `, ${pct(lost / whole)} of all.` : '.') : list.length ? `All ${list.length} runs finished well.` : 'No runs in this time.'));
+  out.push(h('p', { class: 'answer' }, bad.length ? `${failed}. ${bad.length === 1 ? 'It' : 'They'} used ${hrs(lost)} of run time` + (whole ? `, ${pct(lost / whole)} of all.` : '.') : list.length ? 'No run failed or was stopped.' : 'No runs in this time.'));
   if (bad.length) out.push(h('div', { class: 'rows' }, [...groups.values()].sort((p, q) => q.t - p.t || q.n - p.n).slice(0, 6).map(g => h('button', { class: 'line', on: { click: () => showRun(g.r) } },
     h('span', { class: 't' }, h('b', {}, g.r.project), ' ' + title(g.r), h('br'), h('small', {}, RESULTS[g.r.result] + (g.n > 1 ? ` ${g.n} times, last ` : ', ') + when(g.r.asked))), h('span', {}, hrs(g.t))))));
   if (!project) {

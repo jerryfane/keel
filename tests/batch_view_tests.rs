@@ -183,6 +183,8 @@ fn page_marks_the_servers_as_managed_elsewhere_and_tokens_as_not_measured() {
     let path = dir.path().join("batch.json");
     let mut evil = host("<b>netcup</b>", now);
     evil["cpus_used"] = Value::Null;
+    evil["state"] = json!("closed");
+    evil["reason"] = json!("kept <i>free</i>");
     evil["jobs_running"] = json!(7);
     evil["jobs_waiting"] = Value::Null;
     fs::write(
@@ -218,6 +220,7 @@ fn page_marks_the_servers_as_managed_elsewhere_and_tokens_as_not_measured() {
         "1 running · 0 waiting",
         "7 running<",
         "&lt;b&gt;netcup",
+        "closed for new jobs: kept &lt;i&gt;free",
         "12 CPUs, use unknown",
         "not measured",
         "Last 7 days: no direct runs recorded",
