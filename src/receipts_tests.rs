@@ -127,6 +127,7 @@ fn week_counts_waits_and_refusals_and_says_how_far_back_the_records_go() {
         long_waits: 5,
         longest_wait_secs: 937,
         refused: 2,
+        undecided: 1,
         unreadable: 1,
     };
     assert_eq!(week(&cfg, now).unwrap(), want);

@@ -740,6 +740,9 @@ pub struct WeekSummary {
     pub longest_wait_secs: i64,
     /// Runs the queue refused, or that reached their queue timeout.
     pub refused: usize,
+    /// Runs without a grant or an end: still waiting, or their supervisor died. How long they
+    /// waited is not recorded.
+    pub undecided: usize,
     /// Damaged receipts, also those with an unusable time, not counted above.
     pub unreadable: usize,
 }
@@ -776,8 +779,10 @@ pub fn week(cfg: &KeelConfig, now: DateTime<Utc>) -> Result<WeekSummary, String>
         let waited_until = match (&receipt.grant, &receipt.end) {
             (Some(grant), _) => Some(&grant.granted_at),
             (None, Some(end)) => Some(&end.closed_at),
-            // Still waiting, or its supervisor died: nobody recorded an end of the wait.
-            (None, None) => None,
+            (None, None) => {
+                sum.undecided += 1;
+                None
+            }
         };
         if let Some(until) = waited_until {
             let time = |s: &str| DateTime::parse_from_rfc3339(s).ok();
