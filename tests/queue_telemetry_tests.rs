@@ -616,6 +616,13 @@ fn mac_shared_lease_recognizes_setsid_child_and_blocks_unleased_process() {
         // Not a shell script: Keel ignores shells, which only wait for the real GPU process.
         std::os::unix::fs::symlink("/bin/sleep", &helper).unwrap();
 
+        // This part reads the real GPU: under someone else's load the first lease never starts.
+        let hints = &cfg.gpu_process_hints;
+        if probe_mac_hardware_inline(&cfg.nodes[0], &[], hints, None, false).external_manual_busy {
+            eprintln!("skipped: the GPU of this Mac is in use");
+            return;
+        }
+
         let cfg_1 = cfg.clone();
         let helper_1 = helper.to_string_lossy().to_string();
         let t1 = std::thread::spawn(move || {
