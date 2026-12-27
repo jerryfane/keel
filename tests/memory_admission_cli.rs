@@ -72,6 +72,27 @@ resident_baseline_gb = 58.0
             .stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap()
     }
 
+    fn batch(&self, node: &str, id: &str) -> Child {
+        self.keel(&[
+            "run", "--node", node, "--lease-id", id, "--prio", "p2", "--interruptible",
+            "--ram", "8", "--no-preflight", "--timeout", "5s", "--", "/bin/sh", "-c",
+            "touch \"$1.started\"; for i in $(seq 1 150); do [ ! -f \"$1.go\" ] || exit 0; sleep 0.05; done; exit 99",
+            "sh", node,
+        ]).spawn().unwrap()
+    }
+
+    fn measured(&self, available: f64, used: serde_json::Value) {
+        // Only samples newer than the reservation can credit its resident memory.
+        let started = chrono::Utc::now().timestamp();
+        wait_for(|| chrono::Utc::now().timestamp() > started);
+        let sample = serde_json::json!({"samples":[{"at":chrono::Utc::now().timestamp(),
+            "total_gb":275.0,"available_gb":available,"pressure":"normal"}],
+            "reported":false,"scoped_anon_gb":used});
+        let path = self.temp.path().join("state/memory-node-a.json");
+        fs::write(path.with_extension("tmp"), sample.to_string()).unwrap();
+        fs::rename(path.with_extension("tmp"), path).unwrap();
+    }
+
     fn started(&self, name: &str) -> bool {
         self.temp.path().join(format!("{name}.started")).exists()
     }
@@ -96,6 +117,145 @@ fn assert_duplicate(result: Output) {
 
 fn exists(dir: &Path, file: &str) -> bool {
     dir.join(file).exists()
+}
+
+#[test]
+fn tilde_config_and_locks_share_one_exclusive_slot_across_directories() {
+    use std::os::unix::io::AsRawFd;
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join("work");
+    fs::create_dir(&dir).unwrap();
+    fs::write(
+        home.path().join("keel.toml"),
+        "state_dir='~/state'\nlock_dir='~/locks'",
+    )
+    .unwrap();
+    let layout =
+        keel::queue::ensure_target_layout(&home.path().join("locks"), None, "local").unwrap();
+    let lock = fs::File::open(layout.active_lock).unwrap();
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let out = Command::new(env!("CARGO_BIN_EXE_keel"))
+        .current_dir(&dir)
+        .env("HOME", home.path())
+        .env("KEEL_CONFIG", "~/keel.toml")
+        .args([
+            "run",
+            "--node",
+            "local",
+            "--no-preflight",
+            "--timeout",
+            "1s",
+            "--",
+            "/usr/bin/true",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(124), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("GPU lock is busy"));
+    assert!(!dir.join("~").exists());
+}
+
+const FIRST: &str = "keel-0000000000000001";
+const SECOND: &str = "keel-0000000000000002";
+
+#[test]
+fn gang_can_reclaim_memory_from_both_holders_on_one_host() {
+    let rig = Rig::new();
+    rig.write_sample(0);
+    let mut a = rig.batch("node-a", FIRST);
+    let mut b = rig.batch("node-b", SECOND);
+    wait_for(|| rig.started("node-a") && rig.started("node-b"));
+    // Need 177 GB. Neither holder frees the missing 12 GB alone.
+    rig.measured(165.0, serde_json::json!({(FIRST):7.0, (SECOND):7.0}));
+    let mut gang = rig
+        .keel(&[
+            "run",
+            "--gang",
+            "node-a,node-b",
+            "--ram",
+            "100",
+            "--prio",
+            "p1",
+            "--no-preflight",
+            "--timeout",
+            "3s",
+            "--",
+            "/usr/bin/true",
+        ])
+        .spawn()
+        .unwrap();
+    wait_for(|| {
+        gang.try_wait().unwrap().is_some()
+            || (a.try_wait().unwrap().is_some() && b.try_wait().unwrap().is_some())
+    });
+    rig.write_sample(0);
+    rig.allow_exit("node-a");
+    rig.allow_exit("node-b");
+    let exits = [a.wait().unwrap().code(), b.wait().unwrap().code()];
+    assert!(gang.wait().unwrap().success(), "holder exits: {exits:?}");
+    assert_eq!(exits, [Some(143), Some(143)]);
+}
+
+#[test]
+fn unused_reservation_cannot_make_a_yield_look_feasible() {
+    // Need 177 GB. The 8 GB reservation covers the 4 GB gap, but usage is only 1 GB.
+    assert_holder_survives("100", 173.0, None);
+}
+
+fn assert_holder_survives(request: &str, available: f64, sibling_ram: Option<&str>) {
+    let rig = Rig::new();
+    rig.write_sample(0);
+    let sibling = sibling_ram.map(|ram| rig.hold("node-b", "other", ram, None));
+    if sibling.is_some() {
+        wait_for(|| rig.started("other"));
+    }
+    let mut holder = rig.batch("node-a", FIRST);
+    wait_for(|| rig.started("node-a"));
+    rig.measured(available, serde_json::json!({(FIRST):1.0}));
+    let result = rig
+        .keel(&[
+            "run",
+            "--node",
+            "node-a",
+            "--prio",
+            "p1",
+            "--ram",
+            request,
+            "--no-preflight",
+            "--timeout",
+            "1s",
+            "--",
+            "/usr/bin/touch",
+            "urgent.started",
+        ])
+        .output()
+        .unwrap();
+    rig.allow_exit("node-a");
+    if let Some(mut other) = sibling {
+        rig.allow_exit("other");
+        assert!(other.wait().unwrap().success());
+    }
+    assert!(
+        holder.wait().unwrap().success(),
+        "batch was interrupted: {result:?}"
+    );
+    assert!(!rig.started("urgent"));
+    assert!(!result.status.success());
+}
+
+#[test]
+fn impossible_request_never_interrupts_the_holder() {
+    assert_holder_survives("500", 217.0, None);
+}
+
+#[test]
+fn insufficient_free_memory_after_yield_preserves_the_holder() {
+    assert_holder_survives("100", 160.0, None);
+}
+
+#[test]
+fn sibling_reservation_can_prevent_a_useful_yield() {
+    assert_holder_survives("100", 217.0, Some("64"));
 }
 
 #[test]
