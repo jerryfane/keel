@@ -627,35 +627,58 @@ function renderLost() {
 }
 
 // ---- batch servers ----
-const HOST_WHY = { cpu_full: 'all processors taken', memory_full: 'all memory taken', host_memory: 'server itself short of memory', cpu_pressure: 'server too busy', disk: 'disk too full', line: 'room kept for an older job', closed: 'closed for new jobs', unreachable: 'not reachable', docker: 'Docker not ready', wrong_arch: 'wrong kind of processor', missing_feature: 'something the job needs is missing', too_large: 'the job is too large for it', not_allowed: 'the job may only run elsewhere', other: 'other reason' };
-const NO_PLACE = { capacity: 'everything was full', pinning: 'the job may only run on certain servers', locality: 'its files are only on one server', lock: 'another job held what it needed', maintenance: 'maintenance', never_fits: 'too large for every server', unknown: 'reason not recorded' };
 function batchHost(x) {
   const state = x.state === 'unknown' ? 'State unknown' : (x.state === 'open' ? 'Takes jobs' : 'Takes no new jobs now' + (x.reason ? ': ' + x.reason : '')) + (x.jobs_running != null ? `, ${x.jobs_running} running` : '') + (x.jobs_waiting ? `, ${x.jobs_waiting} waiting` : '');
   const blocked = Math.round(x.idle?.blocked_cpus || 0);
-  return h('div', { class: 'line' }, h('span', { class: 't' }, h('b', {}, x.name), h('br'), h('small', {}, state), ...(blocked > 0 ? [h('br'), h('small', {}, `${count(blocked, 'free processor')} cannot be used now` + (x.idle.blocked_by ? ': ' + HOST_WHY[x.idle.blocked_by] : ''))] : [])),
+  return h('div', { class: 'line' }, h('span', { class: 't' }, h('b', {}, x.name), h('br'), h('small', {}, state), ...(blocked > 0 ? [h('br'), h('small', {}, `${count(blocked, 'free processor')} cannot be used now` + (x.idle.blocked_by ? ': ' + x.idle.blocked_by : ''))] : [])),
     h('span', { class: 'v' }, x.cpus_total != null && x.cpus_used != null ? `${Math.max(0, Math.round(x.cpus_total - x.cpus_used))} of ${Math.round(x.cpus_total)} processors free` : '', h('br'), h('small', {}, x.mem_total_gb != null && x.mem_used_gb != null ? `${Math.max(0, Math.round(x.mem_total_gb - x.mem_used_gb))} of ${gb(x.mem_total_gb)} memory free` : '')));
 }
 function batchRouting(r) {
   if (!r.ok) return [h('div', { class: 'h3' }, 'How long jobs waited'), h('p', { class: 'meta' }, 'Not known at the moment.')];
-  const { jobs: j, wait_min: w, total_min: all, waited, no_slot: none, waiting_now: q } = r.figures, min = m => dur(m * 60), n = (v, l) => v != null && `${v} ${l}`;
-  const st = (v, l, tip) => v != null && h('div', {}, h('b', {}, min(v)), h('span', { tip }, l)), row = (l, v) => h('div', { class: 'line', style: { minHeight: '34px', padding: '4px 8px' } }, h('span', { class: 't' }, l), h('span', { class: 'v' }, v));
-  const from = w?.n ? `Measured on ${count(w.n, 'job')}, from the request until the job started.` : null, big = f => f[0].toUpperCase() + f.slice(1);
-  const ends = j && [n(j.ok, 'went well'), n(j.failed, 'failed'), n(j.stopped, 'were stopped'), n(j.no_slot, 'found no place')].filter(Boolean).join(', ');
-  const why = (waited || []).filter(x => x.minutes > 0).sort((a, b) => b.minutes - a.minutes).slice(0, 5), lost = (none || []).filter(x => x.jobs > 0).sort((a, b) => b.jobs - a.jobs);
-  return [h('div', { class: 'h3' }, `Jobs of the last ${dur(r.to - r.from)}`), ends && h('p', { class: 'k-n', style: { marginBottom: '12px' } }, ends),
-    q?.jobs > 0 && h('p', { class: 'k-n', style: { marginBottom: '12px' } }, `${count(q.jobs, 'job')} waiting now` + (q.oldest_min != null ? `, the oldest for ${min(q.oldest_min)}` : '') + (q.starving > 0 ? `, ${q.starving} for over an hour` : '')),
-    from ? h('div', { class: 'stats' }, st(w.median, 'usual wait', from), st(w.p90, '9 of 10 waited less', from), st(w.max, 'longest wait', from), st(all?.median, 'usual time to the result', 'From the request until the results were back.')) : h('p', { class: 'meta' }, 'No waiting time measured yet.'),
-    why.length > 0 && [h('div', { class: 'h3' }, h('span', { tip: 'A job counts once per server and reason, so do not add these up.' }, 'What kept jobs waiting')), h('div', { class: 'rows' }, why.map(x => row(`${x.host}: ${HOST_WHY[x.reason]}`, [min(x.minutes), ' ', x.jobs != null && h('small', {}, count(x.jobs, 'job'))])))],
-    lost.length > 0 && [h('div', { class: 'h3' }, 'Why jobs found no place'), h('div', { class: 'rows' }, lost.map(x => row(big(NO_PLACE[x.cause]) + (x.short_wait ? ', asked to wait under 5 min' : ''), count(x.jobs, 'job'))))]].flat(2);
+  const { jobs: j, wait_min: w, total_min: all, waited, no_slot: none, waiting_now: q } = r.figures, min = m => dur(m * 60);
+  const n = (v, l, u = l) => v != null ? `${v} ${l}` : `${u}: unknown`;
+  const st = (v, l, tip) => h('div', {}, h('b', {}, v != null ? min(v) : 'unknown'), h('span', { tip }, l));
+  const row = (l, v) => h('div', { class: 'line', style: { minHeight: '34px', padding: '4px 8px' } }, h('span', { class: 't' }, l), h('span', { class: 'v' }, v));
+  const big = f => f ? f[0].toUpperCase() + f.slice(1) : 'Reason not recorded';
+  const heading = (r.ends_now ?? Math.abs(epoch() - r.to) <= 1200) ? `Jobs of the last ${dur(r.to - r.from)}` : `Jobs from ${when(r.from)} to ${when(r.to)}`;
+  const ends = j ? [n(j.ok, 'went well'), n(j.failed, 'failed'), n(j.stopped, 'were stopped', 'stopped'), n(j.no_slot, 'found no place')].join(', ') : null;
+  const qLine = q == null ? h('p', { class: 'meta' }, 'Jobs waiting now: not known.')
+    : (q.jobs == null || q.jobs > 0 || q.oldest_min != null || q.starving > 0) && h('p', { class: 'k-n', style: { marginBottom: '12px' } },
+      (q.jobs != null ? `${count(q.jobs, 'job')} waiting now` : 'Unknown number of jobs waiting now')
+      + (q.oldest_min != null ? `, the oldest for ${min(q.oldest_min)}` : q.jobs !== 0 ? ', oldest wait unknown' : '')
+      + (q.starving > 0 ? `, ${q.starving} for over an hour` : q.starving == null && q.jobs !== 0 ? ', unknown for over an hour' : ''));
+  const hasWait = w != null && (w.median != null || w.p90 != null || w.max != null);
+  const waitTip = w?.n != null ? `Measured on ${count(w.n, 'job')}, from the request until the job started.` : 'From the request until the job started (number of jobs not known).';
+  const tiles = [...(hasWait ? [st(w.median, 'usual wait', waitTip), st(w.p90, '9 of 10 waited less', waitTip), st(w.max, 'longest wait', waitTip)] : []),
+    ...(all?.median != null ? [st(all.median, 'usual time to the result', 'From the request until the results were back.')] : hasWait ? [st(null, 'usual time to the result', 'From the request until the results were back.')] : [])];
+  const notes = [!hasWait && (w?.n === 0 ? 'No waiting time measured yet.' : 'Waiting time not known.'), !hasWait && all?.median == null && 'Time to the result not known.'].filter(Boolean);
+  const why = waited && waited.filter(x => x.minutes == null || x.minutes > 0).sort((a, b) => (b.minutes ?? -1) - (a.minutes ?? -1)).slice(0, 5);
+  const lost = none && none.filter(x => x.jobs == null || x.jobs > 0).sort((a, b) => (b.jobs ?? -1) - (a.jobs ?? -1));
+  return [h('div', { class: 'h3' }, heading), ends ? h('p', { class: 'k-n', style: { marginBottom: '12px' } }, ends) : h('p', { class: 'meta' }, 'Job counts not known.'),
+    qLine,
+    notes.length > 0 && h('p', { class: 'meta' }, notes.join(' ')),
+    tiles.length > 0 && h('div', { class: 'stats' }, tiles),
+    why == null ? [h('div', { class: 'h3' }, h('span', { tip: 'A job counts once per server and reason, so do not add these up.' }, 'What kept jobs waiting')), h('p', { class: 'meta' }, 'Not known at the moment.')]
+      : why.length > 0 && [h('div', { class: 'h3' }, h('span', { tip: 'A job counts once per server and reason, so do not add these up.' }, 'What kept jobs waiting')), h('div', { class: 'rows' }, why.map(x => row(`${x.host}: ${x.reason || 'other reason'}`, [x.minutes != null ? min(x.minutes) : 'time unknown', ' ', h('small', {}, x.jobs != null ? count(x.jobs, 'job') : 'jobs unknown')])))],
+    lost == null ? [h('div', { class: 'h3' }, 'Why jobs found no place'), h('p', { class: 'meta' }, 'Not known at the moment.')]
+      : lost.length > 0 && [h('div', { class: 'h3' }, 'Why jobs found no place'), h('div', { class: 'rows' }, lost.map(x => row(big(x.cause) + (x.short_wait ? ', asked to wait under 5 min' : ''), x.jobs != null ? count(x.jobs, 'job') : 'unknown')))]].flat(2);
 }
 function renderBatch() {
   const b = now?.batch, box = $('batch');
   box.hidden = !b;
-  if (!b) return;
+  if (!b) { keepHint(); return; }
+  const f = document.activeElement, at = box.contains(f) && f !== box ? [...box.querySelectorAll('button,[tabindex]')].indexOf(f) : -1;
+  const openTip = !$('tip').hidden && at >= 0 && f.dataset.tip === $('tip').textContent;
   const hosts = b.hosts || [];
   box.replaceChildren(...[h('div', { class: 'head' }, h('h2', {}, 'Batch servers'), h('span', { class: 'meta' }, 'Booked elsewhere, shown here for a look')),
     hosts.length ? h('div', { class: 'rows' }, hosts.map(batchHost)) : h('p', { class: 'meta' }, 'Their state is unknown at the moment.'),
     b.routing && batchRouting(b.routing)].flat().filter(Boolean));
+  if (at >= 0 && !f.isConnected) {
+    const next = box.querySelectorAll('button,[tabindex]')[at];
+    next?.focus({ preventScroll: true });
+    if (openTip && next?.dataset.tip && $('tip').hidden) next.click();
+  }
+  keepHint();
 }
 
 // ---- one run ----
