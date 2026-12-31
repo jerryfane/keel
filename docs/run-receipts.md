@@ -63,7 +63,7 @@ your own account in the configured lock directory.
 | `end.reason` | See below. |
 | `end.keel_exit_code` | What `keel run` exited with; null when it reported an error instead. |
 | `end.command_exit_code`, `end.command_signal` | The command's own status, only when the supervisor collected it. With `--remote` this is the status of the local `ssh` process. |
-| `end.command_ended_at` | When the supervisor collected the command's exit status. It normally looks ten times a second, so the command ended at most about 0.1 s earlier. It cannot look while a slow start notice (up to about 30 s) or a remote pause-window check (up to 12 s) blocks it; then the time can be that much late. Null when it got no status. |
+| `end.command_ended_at` | When the supervisor collected the command's exit status. It normally looks ten times a second, so the command ended at most about 0.1 s earlier. It cannot look while a remote pause-window check (up to 12 s) blocks it; then the time can be that much late. Null when it got no status. |
 | `end.locks_dropped_at` | Read right after the supervisor dropped its own locks. Null without a grant. |
 | `end.released_at` | When nothing held the lease any more. Equal to `locks_dropped_at` when no other process had the lease's locks at that moment. If the two differ, the last such process let go somewhere between the two times. Null without a grant, with leftover processes, when that could not be checked, and with `remote_unverified`. |
 | `end.held_ms` | From `granted_at` to `released_at` on the monotonic clock. Null whenever `released_at` is. |

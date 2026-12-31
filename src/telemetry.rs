@@ -1163,42 +1163,6 @@ pub fn detect_mac_external_gpu_apps_with_tree(
 /// flagged as external GPU work (node override: `metal_alloc_slack_gb`).
 pub const DEFAULT_METAL_ALLOC_SLACK_GB: f64 = 40.0;
 
-/// Shells and process launchers, by executable basename: never GPU work themselves.
-const LAUNCHER_BASENAMES: &[&str] = &[
-    "bash",
-    "sh",
-    "zsh",
-    "dash",
-    "ksh",
-    "fish",
-    "tcsh",
-    "csh",
-    "env",
-    "nohup",
-    "ssh",
-    "sshd",
-    "sudo",
-    "timeout",
-    "gtimeout",
-    "caffeinate",
-    "script",
-    "screen",
-    "tmux",
-    "login",
-    "time",
-    "xargs",
-    "nice",
-    "taskpolicy",
-];
-
-fn is_launcher_process(args: &str) -> bool {
-    let exe = args.split_whitespace().next().unwrap_or("");
-    let base = exe.rsplit('/').next().unwrap_or(exe);
-    // Login shells show as `-zsh`.
-    let base = base.strip_prefix('-').unwrap_or(base);
-    LAUNCHER_BASENAMES.contains(&base)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn detect_mac_external_gpu_apps_impl(
     ps_out: &str,
@@ -1269,7 +1233,7 @@ fn detect_mac_external_gpu_apps_impl(
         // A shell or launcher only waits on its children: a hint in its argv
         // (`bash -c "... bench-worker ..."`, a detached `studio-exclusive -- env BIN=bench-worker`
         // whose parent died) is not GPU work. The GPU process it starts is matched by itself.
-        if !is_leased && (launchers.contains(&pid) || is_launcher_process(args)) {
+        if !is_leased && (launchers.contains(&pid) || is_launcher(command_name(args))) {
             continue;
         }
         let low = args.to_ascii_lowercase();
@@ -1283,7 +1247,7 @@ fn detect_mac_external_gpu_apps_impl(
         // Leased rows keep their attribution. An unleased row only counts as external when its
         // own command line is local GPU work, not Keel itself, a remote client or a reference to
         // work that runs elsewhere.
-        if !is_leased && runs_only_remote_work(pid, args, &low, gpu_hints, has_ppid, &rows) {
+        if !is_leased && runs_only_remote_work(args, &low, gpu_hints) {
             continue;
         }
         let attribution = if is_leased {
@@ -1339,9 +1303,6 @@ fn detect_mac_external_gpu_apps_impl(
     (apps, reason)
 }
 
-/// One `ps -axo pid,ppid,pgid,rss,args` row.
-type PsRow = (u32, u32, u32, u64, String);
-
 /// argv[0] names of the Keel CLI itself (`fleet` is its legacy symlink alias). Keel only
 /// supervises — local jobs run under its lease, remote jobs elsewhere — so an unleased Keel
 /// process is never an external GPU workload.
@@ -1368,6 +1329,18 @@ const PASS_THROUGH_NAMES: &[&str] = &[
 ];
 /// Agent CLIs that only run GPU work through the child commands they start.
 const AGENT_NAMES: &[&str] = &["omp", "claude", "codex", "agy"];
+/// Other session managers and process launchers: never GPU work themselves.
+const OTHER_LAUNCHER_NAMES: &[&str] = &[
+    "sshd",
+    "timeout",
+    "gtimeout",
+    "script",
+    "screen",
+    "tmux",
+    "login",
+    "xargs",
+    "taskpolicy",
+];
 /// Shell control operators and reserved words after which the next word starts a new command.
 const COMMAND_SEPARATORS: &[&str] = &[
     "&&", "||", ";", ";;", "|", "|&", "&", "(", ")", "{", "}", "!", "if", "then", "elif", "else",
@@ -1388,24 +1361,22 @@ fn command_name(args: &str) -> &str {
         .unwrap_or("gpu-proc")
 }
 
+/// Shells, wrappers, agent CLIs and session launchers: never GPU work themselves.
 fn is_launcher(name: &str) -> bool {
-    SHELL_NAMES.contains(&name) || PASS_THROUGH_NAMES.contains(&name) || AGENT_NAMES.contains(&name)
+    // Login shells show as `-zsh`.
+    let name = name.strip_prefix('-').unwrap_or(name);
+    SHELL_NAMES.contains(&name)
+        || PASS_THROUGH_NAMES.contains(&name)
+        || AGENT_NAMES.contains(&name)
+        || OTHER_LAUNCHER_NAMES.contains(&name)
 }
 
 /// Whether an unleased row that matches a GPU hint still runs nothing on the local GPU: it is
-/// Keel, a remote client or an agent CLI itself (each only starts other processes, which are
-/// judged on their own rows), every hint sits inside a Keel or remote-client command line
-/// embedded in its arguments, or it is a shell or wrapper whose live descendants are only those.
-fn runs_only_remote_work(
-    pid: u32,
-    args: &str,
-    low: &str,
-    gpu_hints: &[String],
-    has_ppid: bool,
-    rows: &[PsRow],
-) -> bool {
+/// Keel or a remote client itself, or every hint sits inside a Keel or remote-client command line
+/// embedded in its arguments.
+fn runs_only_remote_work(args: &str, low: &str, gpu_hints: &[String]) -> bool {
     let name = command_name(args);
-    if is_keel_or_remote_client(name) || AGENT_NAMES.contains(&name) {
+    if is_keel_or_remote_client(name) {
         return true;
     }
     // Blank out the embedded Keel / remote-client command lines and look for a surviving hint.
@@ -1417,7 +1388,7 @@ fn runs_only_remote_work(
         let h = h.to_ascii_lowercase();
         h.is_empty() || masked.windows(h.len()).any(|w| w == h.as_bytes())
     });
-    !hint_survives || (has_ppid && launcher_runs_only_remote_work(pid, args, rows))
+    !hint_survives
 }
 
 /// Byte spans of a flat `ps` command line (`ps -o args=`) that are Keel or remote-client
@@ -1521,38 +1492,6 @@ fn is_shell_command_flag(word: &str) -> bool {
             && flags.contains('c')
             && flags.bytes().all(|b| b.is_ascii_alphabetic())
     })
-}
-
-/// Whether a launcher (shell, wrapper or agent CLI) is running nothing but remote work right
-/// now: every live descendant is a Keel process, a remote client or another such launcher, with
-/// at least one Keel or remote client among them. Settles hint text that `ps` flattened behind
-/// a quoted `&&`.
-fn launcher_runs_only_remote_work(pid: u32, args: &str, rows: &[PsRow]) -> bool {
-    if !is_launcher(command_name(args)) {
-        return false;
-    }
-    let mut pending = vec![pid];
-    let mut seen: HashSet<u32> = [pid].into_iter().collect();
-    let mut saw_remote = false;
-    while let Some(parent) = pending.pop() {
-        for &(child, child_ppid, _, _, ref child_args) in rows {
-            if child_ppid != parent || !seen.insert(child) {
-                continue;
-            }
-            let name = command_name(child_args);
-            let is_keel = KEEL_CLI_NAMES.contains(&name);
-            if REMOTE_CLIENT_NAMES.contains(&name) {
-                saw_remote = true;
-            } else if is_keel || is_launcher(name) {
-                // Keel only supervises, so keep walking into whatever it or a launcher started.
-                saw_remote |= is_keel;
-                pending.push(child);
-            } else {
-                return false;
-            }
-        }
-    }
-    saw_remote
 }
 
 async fn http_get_text(

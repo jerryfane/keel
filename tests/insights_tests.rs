@@ -208,8 +208,13 @@ fn hold_messages_are_sorted_into_causes() {
             "studio GPU 91°C: thermal hold, new GPU leases wait until it cools to 75°C",
             WaitCause::Heat,
         ),
+        ("CPU budget: 1 cores wanted, 0 of 1 free", WaitCause::Cpu),
     ] {
         assert_eq!(WaitCause::of(text), Some(cause), "{text}");
     }
     assert_eq!(WaitCause::of("something new"), None);
+    assert!(
+        include_str!("../src/insights.html").contains("cpu:"),
+        "usage page must name the cpu wait cause"
+    );
 }
