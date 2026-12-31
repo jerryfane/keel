@@ -2,8 +2,7 @@
 
 use chrono::{SecondsFormat, TimeZone, Utc};
 use keel::batch_view::{
-    parse_view, read_view_file, BatchHostState, BatchView, OmittedRows, BATCH_VIEW_SCHEMA,
-    MAX_FRESH_SECS,
+    parse_view, read_view_file, BatchHostState, BatchView, BATCH_VIEW_SCHEMA, MAX_FRESH_SECS,
 };
 use keel::config::KeelConfig;
 use keel::telemetry::{KeelState, WorthItSummary};
@@ -394,26 +393,14 @@ fn waited_rows_are_sorted_by_minutes_descending_before_truncating() {
     assert_eq!(waited[0].minutes, Some(41.0));
     assert_eq!(waited[39].host, "h1");
     assert_eq!(waited[39].minutes, Some(2.0));
-    assert_eq!(
-        got.waited_cut,
-        Some(OmittedRows {
-            total: 2,
-            unknown: 1,
-        })
-    );
     assert_eq!(got.waited_omitted, 2);
+    assert_eq!(got.waited_omitted_unknown, 1);
     let no_slot = got.figures.no_slot.unwrap();
     assert_eq!(no_slot.len(), 40);
     assert_eq!(no_slot[0].jobs, Some(41));
     assert_eq!(no_slot[39].jobs, Some(2));
-    assert_eq!(
-        got.no_slot_cut,
-        Some(OmittedRows {
-            total: 2,
-            unknown: 1,
-        })
-    );
     assert_eq!(got.no_slot_omitted, 2);
+    assert_eq!(got.no_slot_omitted_unknown, 1);
 }
 
 #[test]
@@ -447,12 +434,29 @@ fn omitted_rows_keep_numeric_totals_for_older_pages() {
         "waited_omitted must stay a number for open pages across upgrades: {wire}"
     );
     assert_eq!(
+        wire["waited_omitted_unknown"],
+        json!(1),
+        "waited_omitted_unknown must be sent for open pages across upgrades: {wire}"
+    );
+    assert_eq!(
         wire["no_slot_omitted"],
         json!(2),
         "no_slot_omitted must stay a number for open pages across upgrades: {wire}"
     );
-    assert_eq!(wire["waited_cut"], json!({"total": 2, "unknown": 1}));
-    assert_eq!(wire["no_slot_cut"], json!({"total": 2, "unknown": 1}));
+    assert_eq!(
+        wire["no_slot_omitted_unknown"],
+        json!(1),
+        "no_slot_omitted_unknown must be sent for open pages across upgrades: {wire}"
+    );
+    let wire_obj = wire.as_object().unwrap();
+    assert!(
+        !wire_obj.contains_key("waited_cut"),
+        "waited_cut must not be sent alongside waited_omitted: {wire}"
+    );
+    assert!(
+        !wire_obj.contains_key("no_slot_cut"),
+        "no_slot_cut must not be sent alongside no_slot_omitted: {wire}"
+    );
 
     let mut small = view(NOW, vec![host("netcup", NOW)]);
     small["routing"] = routing(NOW);
@@ -460,7 +464,9 @@ fn omitted_rows_keep_numeric_totals_for_older_pages() {
     let obj = small_wire.as_object().unwrap();
     for key in [
         "waited_omitted",
+        "waited_omitted_unknown",
         "no_slot_omitted",
+        "no_slot_omitted_unknown",
         "waited_cut",
         "no_slot_cut",
     ] {

@@ -160,10 +160,10 @@ fn is_zero(n: &usize) -> bool {
     *n == 0
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OmittedRows {
-    pub total: usize,
-    pub unknown: usize,
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct OmittedRows {
+    total: usize,
+    unknown: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -178,16 +178,17 @@ pub struct RoutingView {
     pub ends_now: bool,
     pub figures: RoutingFigures,
     /// `waited` rows dropped by the row limit (known zeros are removed first).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub waited_cut: Option<OmittedRows>,
-    /// `no_slot` rows dropped by the row limit (known zeros are removed first).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub no_slot_cut: Option<OmittedRows>,
-    /// Numeric totals kept alongside `*_cut` so pages left open across an upgrade still show "and N more".
     #[serde(default, skip_serializing_if = "is_zero")]
     pub waited_omitted: usize,
+    /// How many of `waited_omitted` had unknown minutes.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub waited_omitted_unknown: usize,
+    /// `no_slot` rows dropped by the row limit (known zeros are removed first).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub no_slot_omitted: usize,
+    /// How many of `no_slot_omitted` had unknown job counts.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub no_slot_omitted_unknown: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -283,15 +284,15 @@ fn cut_rows<T>(
     rows: &mut Vec<T>,
     keep: impl Fn(&T) -> bool,
     is_unknown: impl Fn(&T) -> bool,
-) -> Option<OmittedRows> {
+) -> OmittedRows {
     rows.retain(keep);
     if rows.len() <= MAX_ROWS {
-        return None;
+        return OmittedRows::default();
     }
     let unknown = rows[MAX_ROWS..].iter().filter(|r| is_unknown(r)).count();
     let total = rows.len() - MAX_ROWS;
     rows.truncate(MAX_ROWS);
-    Some(OmittedRows { total, unknown })
+    OmittedRows { total, unknown }
 }
 
 fn routing_view(raw: Value, now_epoch: i64) -> RoutingView {
@@ -302,10 +303,10 @@ fn routing_view(raw: Value, now_epoch: i64) -> RoutingView {
         to: None,
         ends_now: false,
         figures: RoutingFigures::default(),
-        waited_cut: None,
-        no_slot_cut: None,
         waited_omitted: 0,
+        waited_omitted_unknown: 0,
         no_slot_omitted: 0,
+        no_slot_omitted_unknown: 0,
     };
     let Ok(raw) = serde_json::from_value::<RawRouting>(raw) else {
         return unusable(None);
@@ -330,42 +331,48 @@ fn routing_view(raw: Value, now_epoch: i64) -> RoutingView {
     if let Some(total) = &mut figures.total_min {
         total.median = amount(total.median);
     }
-    let waited_cut = figures.waited.as_mut().and_then(|rows| {
-        for row in rows.iter_mut() {
-            row.host = sanitize_short(&row.host, 32);
-            let (code, text) = known_entry(&row.reason, HOST_REASONS, "other", "other reason");
-            row.reason = code;
-            row.reason_text = Some(text);
-            row.minutes = amount(row.minutes);
-        }
-        rows.sort_by(|a, b| match (a.minutes, b.minutes) {
-            (Some(x), Some(y)) => y.total_cmp(&x),
-            (Some(_), None) => std::cmp::Ordering::Less,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            (None, None) => std::cmp::Ordering::Equal,
-        });
-        cut_rows(
-            rows,
-            |r| r.minutes.is_none_or(|m| m > 0.0),
-            |r| r.minutes.is_none(),
-        )
-    });
-    let no_slot_cut = figures.no_slot.as_mut().and_then(|rows| {
-        rows.sort_by_key(|a| std::cmp::Reverse(a.jobs));
-        let omitted = cut_rows(rows, |r| r.jobs.is_none_or(|j| j > 0), |r| r.jobs.is_none());
-        for row in rows {
-            let (code, text) =
-                known_entry(&row.cause, NO_SLOT_CAUSES, "unknown", "reason not recorded");
-            row.cause = code;
-            row.cause_text = Some(text);
-        }
-        omitted
-    });
+    let waited_cut = figures
+        .waited
+        .as_mut()
+        .map(|rows| {
+            for row in rows.iter_mut() {
+                row.host = sanitize_short(&row.host, 32);
+                let (code, text) = known_entry(&row.reason, HOST_REASONS, "other", "other reason");
+                row.reason = code;
+                row.reason_text = Some(text);
+                row.minutes = amount(row.minutes);
+            }
+            rows.sort_by(|a, b| match (a.minutes, b.minutes) {
+                (Some(x), Some(y)) => y.total_cmp(&x),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            });
+            cut_rows(
+                rows,
+                |r| r.minutes.is_none_or(|m| m > 0.0),
+                |r| r.minutes.is_none(),
+            )
+        })
+        .unwrap_or_default();
+    let no_slot_cut = figures
+        .no_slot
+        .as_mut()
+        .map(|rows| {
+            rows.sort_by_key(|a| std::cmp::Reverse(a.jobs));
+            let omitted = cut_rows(rows, |r| r.jobs.is_none_or(|j| j > 0), |r| r.jobs.is_none());
+            for row in rows {
+                let (code, text) =
+                    known_entry(&row.cause, NO_SLOT_CAUSES, "unknown", "reason not recorded");
+                row.cause = code;
+                row.cause_text = Some(text);
+            }
+            omitted
+        })
+        .unwrap_or_default();
     if let Some(waiting) = &mut figures.waiting_now {
         waiting.oldest_min = amount(waiting.oldest_min);
     }
-    let waited_omitted = waited_cut.map_or(0, |o| o.total);
-    let no_slot_omitted = no_slot_cut.map_or(0, |o| o.total);
     RoutingView {
         ok: true,
         age_secs,
@@ -373,10 +380,10 @@ fn routing_view(raw: Value, now_epoch: i64) -> RoutingView {
         to,
         ends_now,
         figures,
-        waited_cut,
-        no_slot_cut,
-        waited_omitted,
-        no_slot_omitted,
+        waited_omitted: waited_cut.total,
+        waited_omitted_unknown: waited_cut.unknown,
+        no_slot_omitted: no_slot_cut.total,
+        no_slot_omitted_unknown: no_slot_cut.unknown,
     }
 }
 

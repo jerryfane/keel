@@ -47,6 +47,9 @@ pub fn parse_range(query: Option<&str>) -> u32 {
 /// One run, from Keel's receipts or from the CI file. Times are epoch seconds.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Run {
+    /// Stable per-run ID (absent for sources that do not carry one).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     /// `keel` or `ci`.
     pub source: &'static str,
     pub project: String,
@@ -92,6 +95,7 @@ fn keel_run(r: &Receipt, alive: bool, private: &[String]) -> Option<Run> {
         },
     };
     Some(Run {
+        id: (!r.run_id.is_empty()).then(|| r.run_id.clone()),
         source: "keel",
         project: sanitize_short(&mask_caller_label(&r.owner, private).0, 48),
         kind: String::new(),
@@ -168,6 +172,7 @@ fn read_ci_runs(path: &Path, private: &[String]) -> Option<CiRuns> {
                 _ => "unknown",
             };
             Run {
+                id: None,
                 source: "ci",
                 project: ci_project(&project, private),
                 kind: sanitize_short(&kind, 48),
