@@ -2,7 +2,8 @@
 
 use chrono::{SecondsFormat, TimeZone, Utc};
 use keel::batch_view::{
-    parse_view, read_view_file, BatchHostState, BatchView, BATCH_VIEW_SCHEMA, MAX_FRESH_SECS,
+    parse_view, read_view_file, BatchHostState, BatchView, OmittedRows, BATCH_VIEW_SCHEMA,
+    MAX_FRESH_SECS,
 };
 use keel::config::KeelConfig;
 use keel::telemetry::{KeelState, WorthItSummary};
@@ -374,8 +375,15 @@ fn waited_rows_are_sorted_by_minutes_descending_before_truncating() {
             })
         })
         .collect();
+    rows.push(json!({"host": "h_zero", "reason": "disk", "jobs": 3, "minutes": 0}));
     rows.push(json!({"host": "h_unknown", "reason": "disk", "jobs": 9, "minutes": null}));
     r["waited"] = Value::Array(rows);
+    let mut no_slot: Vec<Value> = (0..41)
+        .map(|i| json!({"cause": "capacity", "short_wait": false, "jobs": i + 1}))
+        .collect();
+    no_slot.push(json!({"cause": "lock", "short_wait": false, "jobs": 0}));
+    no_slot.push(json!({"cause": "maintenance", "short_wait": false, "jobs": null}));
+    r["no_slot"] = Value::Array(no_slot);
     let mut v = view(NOW, vec![host("netcup", NOW)]);
     v["routing"] = r;
     let got = parse(&v).routing.unwrap();
@@ -386,6 +394,22 @@ fn waited_rows_are_sorted_by_minutes_descending_before_truncating() {
     assert_eq!(waited[0].minutes, Some(41.0));
     assert_eq!(waited[39].host, "h1");
     assert_eq!(waited[39].minutes, Some(2.0));
-    assert_eq!(got.waited_omitted, 2);
-    assert_eq!(got.waited_omitted_unknown, 1);
+    assert_eq!(
+        got.waited_omitted,
+        Some(OmittedRows {
+            total: 2,
+            unknown: 1,
+        })
+    );
+    let no_slot = got.figures.no_slot.unwrap();
+    assert_eq!(no_slot.len(), 40);
+    assert_eq!(no_slot[0].jobs, Some(41));
+    assert_eq!(no_slot[39].jobs, Some(2));
+    assert_eq!(
+        got.no_slot_omitted,
+        Some(OmittedRows {
+            total: 2,
+            unknown: 1,
+        })
+    );
 }

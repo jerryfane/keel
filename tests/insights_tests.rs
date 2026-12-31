@@ -216,21 +216,20 @@ fn usage_page_names_every_wait_cause() {
         WaitCause::Machine,
     ];
     for cause in all_causes {
-        // Exhaustive match: adding a WaitCause variant fails to compile until listed above.
-        match cause {
-            WaitCause::AnotherRun
-            | WaitCause::OutsideWork
-            | WaitCause::Memory
-            | WaitCause::Cpu
-            | WaitCause::PauseWindow
-            | WaitCause::Heat
-            | WaitCause::Machine => {}
-        }
+        let expected_key = match cause {
+            WaitCause::AnotherRun => "another_run",
+            WaitCause::OutsideWork => "outside_work",
+            WaitCause::Memory => "memory",
+            WaitCause::Cpu => "cpu",
+            WaitCause::PauseWindow => "pause_window",
+            WaitCause::Heat => "heat",
+            WaitCause::Machine => "machine",
+        };
         let serialized = serde_json::to_value(cause).unwrap();
-        let key = serialized.as_str().unwrap();
+        assert_eq!(serialized.as_str(), Some(expected_key));
         assert!(
-            keys.contains(key),
-            "usage page CAUSES is missing key '{key}' (found: {keys:?})"
+            keys.contains(expected_key),
+            "usage page CAUSES is missing key '{expected_key}' (found: {keys:?})"
         );
     }
 }

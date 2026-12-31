@@ -156,8 +156,10 @@ pub struct RoutingFigures {
     pub waiting_now: Option<WaitingNow>,
 }
 
-fn is_zero(n: &usize) -> bool {
-    *n == 0
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OmittedRows {
+    pub total: usize,
+    pub unknown: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -171,18 +173,12 @@ pub struct RoutingView {
     /// True when `to` lies within the freshness window of now.
     pub ends_now: bool,
     pub figures: RoutingFigures,
-    /// `waited` rows dropped by the row limit (with positive or unknown minutes).
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub waited_omitted: usize,
-    /// How many of `waited_omitted` had unknown minutes.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub waited_omitted_unknown: usize,
-    /// `no_slot` rows dropped by the row limit (with positive or unknown job counts).
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub no_slot_omitted: usize,
-    /// How many of `no_slot_omitted` had unknown job counts.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub no_slot_omitted_unknown: usize,
+    /// `waited` rows dropped by the row limit (known zeros are removed first).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waited_omitted: Option<OmittedRows>,
+    /// `no_slot` rows dropped by the row limit (known zeros are removed first).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_slot_omitted: Option<OmittedRows>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -273,6 +269,22 @@ fn idle_view(raw: Value) -> Option<IdleCpus> {
     })
 }
 
+/// Drops rows with a known zero, truncates to `MAX_ROWS`, and counts what was cut.
+fn cut_rows<T>(
+    rows: &mut Vec<T>,
+    keep: impl Fn(&T) -> bool,
+    is_unknown: impl Fn(&T) -> bool,
+) -> Option<OmittedRows> {
+    rows.retain(keep);
+    if rows.len() <= MAX_ROWS {
+        return None;
+    }
+    let unknown = rows[MAX_ROWS..].iter().filter(|r| is_unknown(r)).count();
+    let total = rows.len() - MAX_ROWS;
+    rows.truncate(MAX_ROWS);
+    Some(OmittedRows { total, unknown })
+}
+
 fn routing_view(raw: Value, now_epoch: i64) -> RoutingView {
     let unusable = |age_secs| RoutingView {
         ok: false,
@@ -281,10 +293,8 @@ fn routing_view(raw: Value, now_epoch: i64) -> RoutingView {
         to: None,
         ends_now: false,
         figures: RoutingFigures::default(),
-        waited_omitted: 0,
-        waited_omitted_unknown: 0,
-        no_slot_omitted: 0,
-        no_slot_omitted_unknown: 0,
+        waited_omitted: None,
+        no_slot_omitted: None,
     };
     let Ok(raw) = serde_json::from_value::<RawRouting>(raw) else {
         return unusable(None);
@@ -309,8 +319,7 @@ fn routing_view(raw: Value, now_epoch: i64) -> RoutingView {
     if let Some(total) = &mut figures.total_min {
         total.median = amount(total.median);
     }
-    let (mut waited_omitted, mut waited_omitted_unknown) = (0, 0);
-    if let Some(rows) = &mut figures.waited {
+    let waited_omitted = figures.waited.as_mut().and_then(|rows| {
         for row in rows.iter_mut() {
             row.host = sanitize_short(&row.host, 32);
             let (code, text) = known_entry(&row.reason, HOST_REASONS, "other", "other reason");
@@ -324,39 +333,23 @@ fn routing_view(raw: Value, now_epoch: i64) -> RoutingView {
             (None, Some(_)) => std::cmp::Ordering::Greater,
             (None, None) => std::cmp::Ordering::Equal,
         });
-        if rows.len() > MAX_ROWS {
-            for dropped in &rows[MAX_ROWS..] {
-                if dropped.minutes.is_none_or(|m| m > 0.0) {
-                    waited_omitted += 1;
-                    if dropped.minutes.is_none() {
-                        waited_omitted_unknown += 1;
-                    }
-                }
-            }
-            rows.truncate(MAX_ROWS);
-        }
-    }
-    let (mut no_slot_omitted, mut no_slot_omitted_unknown) = (0, 0);
-    if let Some(rows) = &mut figures.no_slot {
+        cut_rows(
+            rows,
+            |r| r.minutes.is_none_or(|m| m > 0.0),
+            |r| r.minutes.is_none(),
+        )
+    });
+    let no_slot_omitted = figures.no_slot.as_mut().and_then(|rows| {
         rows.sort_by_key(|a| std::cmp::Reverse(a.jobs));
-        if rows.len() > MAX_ROWS {
-            for dropped in &rows[MAX_ROWS..] {
-                if dropped.jobs.is_none_or(|j| j > 0) {
-                    no_slot_omitted += 1;
-                    if dropped.jobs.is_none() {
-                        no_slot_omitted_unknown += 1;
-                    }
-                }
-            }
-            rows.truncate(MAX_ROWS);
-        }
+        let omitted = cut_rows(rows, |r| r.jobs.is_none_or(|j| j > 0), |r| r.jobs.is_none());
         for row in rows {
             let (code, text) =
                 known_entry(&row.cause, NO_SLOT_CAUSES, "unknown", "reason not recorded");
             row.cause = code;
             row.cause_text = Some(text);
         }
-    }
+        omitted
+    });
     if let Some(waiting) = &mut figures.waiting_now {
         waiting.oldest_min = amount(waiting.oldest_min);
     }
@@ -368,9 +361,7 @@ fn routing_view(raw: Value, now_epoch: i64) -> RoutingView {
         ends_now,
         figures,
         waited_omitted,
-        waited_omitted_unknown,
         no_slot_omitted,
-        no_slot_omitted_unknown,
     }
 }
 
