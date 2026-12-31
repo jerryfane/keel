@@ -268,7 +268,8 @@ fn routing_figures_are_shown_as_sent_and_unknown_codes_become_other() {
     let got = parse(&v);
     let idle = got.hosts[0].idle.as_ref().unwrap();
     assert_eq!(idle.blocked_cpus, Some(6.4));
-    assert_eq!(idle.blocked_by.as_deref(), Some("server too busy"));
+    assert_eq!(idle.blocked_by.as_deref(), Some("cpu_pressure"));
+    assert_eq!(idle.blocked_by_text.as_deref(), Some("server too busy"));
 
     let r = got.routing.unwrap();
     assert!(r.ok);
@@ -280,10 +281,22 @@ fn routing_figures_are_shown_as_sent_and_unknown_codes_become_other() {
     let (wait, total) = (f.wait_min.unwrap(), f.total_min.unwrap());
     assert_eq!((wait.n, wait.median), (Some(0), None));
     assert_eq!(total.median, Some(2.5));
-    let reasons: Vec<_> = f.waited.unwrap().into_iter().map(|w| w.reason).collect();
-    assert_eq!(reasons, ["all memory taken", "other reason"]);
-    let causes: Vec<_> = f.no_slot.unwrap().into_iter().map(|n| n.cause).collect();
-    assert_eq!(causes, ["reason not recorded", "everything was full"]);
+    let waited = f.waited.unwrap();
+    let reason_codes: Vec<_> = waited.iter().map(|w| w.reason.as_str()).collect();
+    let reason_texts: Vec<_> = waited
+        .iter()
+        .map(|w| w.reason_text.as_deref().unwrap())
+        .collect();
+    assert_eq!(reason_codes, ["memory_full", "other"]);
+    assert_eq!(reason_texts, ["all memory taken", "other reason"]);
+    let no_slot = f.no_slot.unwrap();
+    let cause_codes: Vec<_> = no_slot.iter().map(|n| n.cause.as_str()).collect();
+    let cause_texts: Vec<_> = no_slot
+        .iter()
+        .map(|n| n.cause_text.as_deref().unwrap())
+        .collect();
+    assert_eq!(cause_codes, ["unknown", "capacity"]);
+    assert_eq!(cause_texts, ["reason not recorded", "everything was full"]);
 }
 
 #[test]
@@ -373,4 +386,6 @@ fn waited_rows_are_sorted_by_minutes_descending_before_truncating() {
     assert_eq!(waited[0].minutes, Some(41.0));
     assert_eq!(waited[39].host, "h1");
     assert_eq!(waited[39].minutes, Some(2.0));
+    assert_eq!(got.waited_omitted, 2);
+    assert_eq!(got.waited_omitted_unknown, 1);
 }

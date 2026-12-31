@@ -272,7 +272,7 @@ fn reused_lease_id_counts_surviving_orphan_ram_on_sibling_node() {
     let cfg = KeelConfig {
         lock_dir: tmp.path().join("locks"),
         legacy_lock_dir: None,
-        nodes: vec![node("gpu-a"), node("gpu-b")],
+        nodes: vec![node("gpu-a"), node("gpu-b"), node("gpu-c")],
         ..Default::default()
     };
     let lease_id = "keel-00000000000000ac";
@@ -315,10 +315,44 @@ fn reused_lease_id_counts_surviving_orphan_ram_on_sibling_node() {
     .expect("surviving orphan RAM must be counted when reusing lease_id on sibling node");
     assert!(err.contains("headroom"), "unexpected error: {err}");
 
+    // 2. When a reused lease_id IS admitted alongside a live orphan (two different PIDs, same
+    // lease_id), a third run must count BOTH reservations, not deduplicate them by lease_id.
+    let orphan_30 = crate::telemetry::ActiveLeaseEntry {
+        ram_gb: 30.0,
+        ..orphan_entry.clone()
+    };
+    fs::write(&res_path, serde_json::to_vec(&[&orphan_30]).unwrap()).unwrap();
+    let reused_b = reserve_ram_atomic(
+        &cfg,
+        "gpu-b",
+        lease_id,
+        "worker",
+        30.0,
+        false,
+        Some((100.0, 80.0)),
+    )
+    .expect("reused lease_id fits alongside 30 GB orphan (60 GB < 80 GB usable)");
+    let third_err = reserve_ram_atomic(
+        &cfg,
+        "gpu-c",
+        "keel-00000000000000ad",
+        "other",
+        30.0,
+        false,
+        Some((100.0, 80.0)),
+    )
+    .err()
+    .expect("third run must count both live reservations sharing lease_id with different PIDs");
+    assert!(
+        third_err.contains("headroom"),
+        "unexpected error: {third_err}"
+    );
+    drop(reused_b);
+
     let _ = orphan.kill();
     let _ = orphan.wait();
 
-    // 2. Crashed supervisor with nothing left running: reusing the lease_id on gpu-b must work.
+    // 3. Crashed supervisor with nothing left running: reusing the lease_id on gpu-b must work.
     let dead_entry = crate::telemetry::ActiveLeaseEntry {
         child_pid: None,
         child_birth: None,
@@ -337,14 +371,15 @@ fn reused_lease_id_counts_surviving_orphan_ram_on_sibling_node() {
     .expect("reuse after crash with no surviving command must succeed");
     drop(recovered);
 
-    // 3. Normal run by the same supervisor across sibling nodes must not count its own RAM twice.
+    // 4. Normal run by the same supervisor across sibling nodes must not count its own RAM twice,
+    // neither for itself nor for a third run.
     fs::remove_file(&res_path).unwrap();
     let own_a = reserve_ram_atomic(
         &cfg,
         "gpu-a",
         lease_id,
         "worker",
-        40.0,
+        30.0,
         false,
         Some((100.0, 80.0)),
     )
@@ -354,10 +389,20 @@ fn reused_lease_id_counts_surviving_orphan_ram_on_sibling_node() {
         "gpu-b",
         lease_id,
         "worker",
-        40.0,
+        30.0,
         false,
         Some((100.0, 80.0)),
     )
     .expect("same supervisor reserving on sibling node must not double-count its own RAM");
-    drop((own_a, own_b));
+    let third_ok = reserve_ram_atomic(
+        &cfg,
+        "gpu-c",
+        "keel-00000000000000ae",
+        "other",
+        30.0,
+        false,
+        Some((100.0, 80.0)),
+    )
+    .expect("sibling entries of the same supervisor PID must be counted once for a third run");
+    drop((own_a, own_b, third_ok));
 }

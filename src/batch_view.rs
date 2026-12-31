@@ -86,6 +86,9 @@ pub struct IdleCpus {
     /// Free on paper, but no job may take them now, because of `blocked_by`.
     pub blocked_cpus: Option<f64>,
     pub blocked_by: Option<String>,
+    /// Plain wording for `blocked_by` (the code stays in `blocked_by` for older open pages).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_by_text: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -116,6 +119,9 @@ pub struct TotalMin {
 pub struct WaitedRow {
     pub host: String,
     pub reason: String,
+    /// Plain wording for `reason` (the code stays in `reason` for older open pages).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_text: Option<String>,
     pub jobs: Option<u64>,
     pub minutes: Option<f64>,
 }
@@ -123,6 +129,9 @@ pub struct WaitedRow {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NoSlotRow {
     pub cause: String,
+    /// Plain wording for `cause` (the code stays in `cause` for older open pages).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause_text: Option<String>,
     /// The caller allowed less than 5 minutes; a remark, not a cause.
     pub short_wait: Option<bool>,
     pub jobs: Option<u64>,
@@ -147,6 +156,10 @@ pub struct RoutingFigures {
     pub waiting_now: Option<WaitingNow>,
 }
 
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RoutingView {
     /// False when the figures are unusable or stale; `figures` is then empty.
@@ -158,6 +171,18 @@ pub struct RoutingView {
     /// True when `to` lies within the freshness window of now.
     pub ends_now: bool,
     pub figures: RoutingFigures,
+    /// `waited` rows dropped by the row limit (with positive or unknown minutes).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub waited_omitted: usize,
+    /// How many of `waited_omitted` had unknown minutes.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub waited_omitted_unknown: usize,
+    /// `no_slot` rows dropped by the row limit (with positive or unknown job counts).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub no_slot_omitted: usize,
+    /// How many of `no_slot_omitted` had unknown job counts.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub no_slot_omitted_unknown: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -216,22 +241,35 @@ fn amount(v: Option<f64>) -> Option<f64> {
     v.filter(|v| v.is_finite() && *v >= 0.0)
 }
 
-/// Plain wording for `code`, or `fallback` when it is unknown.
-fn known_text(code: &str, known: &[(&str, &str)], fallback: &str) -> String {
+/// Normalized code (for older pages) and plain wording for `code`.
+fn known_entry(
+    code: &str,
+    known: &[(&str, &str)],
+    fallback_code: &str,
+    fallback_text: &str,
+) -> (String, String) {
     known
         .iter()
-        .find_map(|&(k, text)| (k == code).then_some(text))
-        .unwrap_or(fallback)
-        .into()
+        .find_map(|&(k, text)| (k == code).then_some((k, text)))
+        .map_or_else(
+            || (fallback_code.into(), fallback_text.into()),
+            |(k, text)| (k.into(), text.into()),
+        )
 }
 
 fn idle_view(raw: Value) -> Option<IdleCpus> {
     let idle: IdleCpus = serde_json::from_value(raw).ok()?;
+    let (blocked_by, blocked_by_text) = match idle.blocked_by {
+        Some(r) => {
+            let (code, text) = known_entry(&r, HOST_REASONS, "other", "other reason");
+            (Some(code), Some(text))
+        }
+        None => (None, None),
+    };
     Some(IdleCpus {
         blocked_cpus: amount(idle.blocked_cpus),
-        blocked_by: idle
-            .blocked_by
-            .map(|r| known_text(&r, HOST_REASONS, "other reason")),
+        blocked_by,
+        blocked_by_text,
     })
 }
 
@@ -243,6 +281,10 @@ fn routing_view(raw: Value, now_epoch: i64) -> RoutingView {
         to: None,
         ends_now: false,
         figures: RoutingFigures::default(),
+        waited_omitted: 0,
+        waited_omitted_unknown: 0,
+        no_slot_omitted: 0,
+        no_slot_omitted_unknown: 0,
     };
     let Ok(raw) = serde_json::from_value::<RawRouting>(raw) else {
         return unusable(None);
@@ -267,10 +309,13 @@ fn routing_view(raw: Value, now_epoch: i64) -> RoutingView {
     if let Some(total) = &mut figures.total_min {
         total.median = amount(total.median);
     }
+    let (mut waited_omitted, mut waited_omitted_unknown) = (0, 0);
     if let Some(rows) = &mut figures.waited {
         for row in rows.iter_mut() {
             row.host = sanitize_short(&row.host, 32);
-            row.reason = known_text(&row.reason, HOST_REASONS, "other reason");
+            let (code, text) = known_entry(&row.reason, HOST_REASONS, "other", "other reason");
+            row.reason = code;
+            row.reason_text = Some(text);
             row.minutes = amount(row.minutes);
         }
         rows.sort_by(|a, b| match (a.minutes, b.minutes) {
@@ -279,13 +324,37 @@ fn routing_view(raw: Value, now_epoch: i64) -> RoutingView {
             (None, Some(_)) => std::cmp::Ordering::Greater,
             (None, None) => std::cmp::Ordering::Equal,
         });
-        rows.truncate(MAX_ROWS);
+        if rows.len() > MAX_ROWS {
+            for dropped in &rows[MAX_ROWS..] {
+                if dropped.minutes.is_none_or(|m| m > 0.0) {
+                    waited_omitted += 1;
+                    if dropped.minutes.is_none() {
+                        waited_omitted_unknown += 1;
+                    }
+                }
+            }
+            rows.truncate(MAX_ROWS);
+        }
     }
+    let (mut no_slot_omitted, mut no_slot_omitted_unknown) = (0, 0);
     if let Some(rows) = &mut figures.no_slot {
         rows.sort_by_key(|a| std::cmp::Reverse(a.jobs));
-        rows.truncate(MAX_ROWS);
+        if rows.len() > MAX_ROWS {
+            for dropped in &rows[MAX_ROWS..] {
+                if dropped.jobs.is_none_or(|j| j > 0) {
+                    no_slot_omitted += 1;
+                    if dropped.jobs.is_none() {
+                        no_slot_omitted_unknown += 1;
+                    }
+                }
+            }
+            rows.truncate(MAX_ROWS);
+        }
         for row in rows {
-            row.cause = known_text(&row.cause, NO_SLOT_CAUSES, "reason not recorded");
+            let (code, text) =
+                known_entry(&row.cause, NO_SLOT_CAUSES, "unknown", "reason not recorded");
+            row.cause = code;
+            row.cause_text = Some(text);
         }
     }
     if let Some(waiting) = &mut figures.waiting_now {
@@ -298,6 +367,10 @@ fn routing_view(raw: Value, now_epoch: i64) -> RoutingView {
         to,
         ends_now,
         figures,
+        waited_omitted,
+        waited_omitted_unknown,
+        no_slot_omitted,
+        no_slot_omitted_unknown,
     }
 }
 

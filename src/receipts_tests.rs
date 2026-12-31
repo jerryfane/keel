@@ -390,3 +390,84 @@ fn cpu_wait_cause_is_readable_by_old_and_new_readers() {
     let future_cause: Receipt = serde_json::from_value(v).unwrap();
     assert_eq!(future_cause.waited_for, None);
 }
+
+#[test]
+fn defer_reason_maps_every_variant_to_its_wait_cause() {
+    let cases = [
+        (
+            DeferReason::FencedRemoteScope {
+                target: "gpu-1".into(),
+                detail: "fenced".into(),
+            },
+            WaitCause::Machine,
+        ),
+        (
+            DeferReason::NodeUnreachable {
+                target: "gpu-1".into(),
+            },
+            WaitCause::Machine,
+        ),
+        (
+            DeferReason::ExternalManualBusy {
+                target: "gpu-1".into(),
+                detail: "external".into(),
+            },
+            WaitCause::OutsideWork,
+        ),
+        (
+            DeferReason::PauseWindowClosed {
+                target: "gpu-1".into(),
+                detail: "paused".into(),
+            },
+            WaitCause::PauseWindow,
+        ),
+        (
+            DeferReason::GpuBusy {
+                target: "gpu-1".into(),
+            },
+            WaitCause::AnotherRun,
+        ),
+        (
+            DeferReason::QueuedBehind {
+                target: "gpu-1".into(),
+                ahead_owner: "other".into(),
+            },
+            WaitCause::AnotherRun,
+        ),
+        (
+            DeferReason::RamBudgetExceeded {
+                target: "gpu-1".into(),
+                detail: "ram".into(),
+            },
+            WaitCause::Memory,
+        ),
+        (
+            DeferReason::TelemetryUnavailable {
+                target: "gpu-1".into(),
+            },
+            WaitCause::Memory,
+        ),
+        (
+            DeferReason::ThermalHold {
+                target: "gpu-1".into(),
+                detail: "hot".into(),
+            },
+            WaitCause::Heat,
+        ),
+    ];
+    for (reason, expected) in &cases {
+        // Exhaustive check so adding a DeferReason variant forces adding a row above.
+        match reason {
+            DeferReason::FencedRemoteScope { .. }
+            | DeferReason::NodeUnreachable { .. }
+            | DeferReason::ExternalManualBusy { .. }
+            | DeferReason::PauseWindowClosed { .. }
+            | DeferReason::GpuBusy { .. }
+            | DeferReason::QueuedBehind { .. }
+            | DeferReason::RamBudgetExceeded { .. }
+            | DeferReason::TelemetryUnavailable { .. }
+            | DeferReason::ThermalHold { .. } => {}
+        }
+        assert_eq!(WaitCause::from(reason), *expected, "{reason:?}");
+    }
+}

@@ -206,7 +206,26 @@ fn usage_page_names_every_wait_cause() {
                 .map(|(k, _)| k.trim().trim_matches(['\'', '"']))
         })
         .collect();
-    for cause in WaitCause::ALL {
+    let all_causes = [
+        WaitCause::AnotherRun,
+        WaitCause::OutsideWork,
+        WaitCause::Memory,
+        WaitCause::Cpu,
+        WaitCause::PauseWindow,
+        WaitCause::Heat,
+        WaitCause::Machine,
+    ];
+    for cause in all_causes {
+        // Exhaustive match: adding a WaitCause variant fails to compile until listed above.
+        match cause {
+            WaitCause::AnotherRun
+            | WaitCause::OutsideWork
+            | WaitCause::Memory
+            | WaitCause::Cpu
+            | WaitCause::PauseWindow
+            | WaitCause::Heat
+            | WaitCause::Machine => {}
+        }
         let serialized = serde_json::to_value(cause).unwrap();
         let key = serialized.as_str().unwrap();
         assert!(
