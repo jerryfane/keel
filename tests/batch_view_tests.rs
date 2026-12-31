@@ -236,3 +236,89 @@ fn page_marks_the_servers_as_managed_elsewhere_and_tokens_as_not_measured() {
     cfg.batch_view_path = None;
     assert!(!render_snapshot_html(&cfg, &state).contains("Batch servers"));
 }
+
+fn routing(now: i64) -> Value {
+    json!({
+        "schema": "fleetup.batch-routing/1", "generated_at": iso(now - 30),
+        "from": iso(now - 86_430), "to": iso(now - 30), "chooser": "current",
+        "jobs": {"ok": 160, "failed": 30, "no_slot": 6, "stopped": null},
+        "wait_min": {"n": 0, "median": null, "p90": null, "max": null},
+        "total_min": {"n": 69, "median": 2.5, "p90": -1},
+        "size": null,
+        "waited": [
+            {"host": "netcup", "reason": "memory_full", "jobs": 19, "minutes": 49},
+            {"host": "netcup", "reason": "<b>new</b>", "jobs": 1, "minutes": 2},
+        ],
+        "no_slot": [
+            {"cause": "capacity", "short_wait": true, "jobs": 2},
+            {"cause": "brand_new", "short_wait": null, "jobs": 4},
+        ],
+        "waiting_now": {"jobs": 0, "oldest_min": null, "starving": 0},
+        "prediction": {"mode": "shadow"},
+    })
+}
+
+#[test]
+fn routing_figures_are_shown_as_sent_and_unknown_codes_become_other() {
+    let mut h = host("netcup", NOW);
+    h["idle"] =
+        json!({"cpus": 6.4, "usable_cpus": 0.0, "blocked_cpus": 6.4, "blocked_by": "cpu_pressure"});
+    let mut v = view(NOW, vec![h]);
+    v["routing"] = routing(NOW);
+    let got = parse(&v);
+    let idle = got.hosts[0].idle.as_ref().unwrap();
+    assert_eq!(
+        (idle.usable_cpus, idle.blocked_cpus),
+        (Some(0.0), Some(6.4))
+    );
+    assert_eq!(idle.blocked_by.as_deref(), Some("cpu_pressure"));
+
+    let r = got.routing.unwrap();
+    assert!(r.ok);
+    assert_eq!((r.from, r.to), (Some(NOW - 86_430), Some(NOW - 30)));
+    let f = r.figures;
+    let jobs = f.jobs.unwrap();
+    assert_eq!((jobs.ok, jobs.stopped), (Some(160), None));
+    let (wait, total) = (f.wait_min.unwrap(), f.total_min.unwrap());
+    assert_eq!((wait.n, wait.median), (Some(0), None));
+    assert_eq!((total.median, total.p90), (Some(2.5), None));
+    let reasons: Vec<_> = f.waited.unwrap().into_iter().map(|w| w.reason).collect();
+    assert_eq!(reasons, ["memory_full", "other"]);
+    let causes: Vec<_> = f.no_slot.unwrap().into_iter().map(|n| n.cause).collect();
+    assert_eq!(causes, ["capacity", "unknown"]);
+}
+
+#[test]
+fn unusable_routing_figures_are_unknown_and_leave_the_hosts_alone() {
+    let mut cases = vec![json!("text"), json!({}), json!([1])];
+    for (key, bad) in [
+        ("generated_at", json!(iso(NOW - 1_201))),
+        ("generated_at", json!(iso(NOW + 3_600))),
+        ("schema", json!("fleetup.batch-routing/2")),
+        ("to", json!(iso(NOW - 90_000))),
+        ("from", json!("yesterday")),
+        ("waited", json!([{"host": 3}])),
+        ("jobs", json!({"ok": "many"})),
+    ] {
+        let mut r = routing(NOW);
+        r[key] = bad;
+        cases.push(r);
+    }
+    for case in cases {
+        let mut h = host("netcup", NOW);
+        h["idle"] = json!("damaged");
+        let mut v = view(NOW, vec![h]);
+        v["routing"] = case.clone();
+        let got = parse(&v);
+        assert_eq!(got.hosts[0].jobs_running, Some(1), "{case}");
+        assert_eq!(got.hosts[0].idle, None);
+        let r = got.routing.unwrap();
+        assert!(!r.ok, "{case}");
+        assert_eq!(r.figures, Default::default(), "{case}");
+    }
+    assert_eq!(
+        parse(&view(NOW, vec![host("netcup", NOW)])).routing,
+        None,
+        "a writer without routing figures is no fault"
+    );
+}

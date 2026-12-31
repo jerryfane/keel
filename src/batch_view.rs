@@ -7,11 +7,42 @@
 use crate::config::KeelConfig;
 use crate::macserve_view::{expand_tilde, parse_rfc3339_epoch, read_bounded, sanitize_short};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::path::Path;
 
 pub const BATCH_VIEW_SCHEMA: &str = "fleetup.batch-view/1";
 /// The writer renews the file every 2 minutes and asks readers to distrust it after 10.
 pub const MAX_FRESH_SECS: i64 = 600;
+pub const ROUTING_SCHEMA: &str = "fleetup.batch-routing/1";
+/// The routing figures are renewed less often than the view that carries them.
+pub const ROUTING_MAX_FRESH_SECS: i64 = 1_200;
+/// Why a host did not take a job at some moment; any other code is shown as `other`.
+const HOST_REASONS: &[&str] = &[
+    "cpu_full",
+    "memory_full",
+    "host_memory",
+    "cpu_pressure",
+    "disk",
+    "line",
+    "closed",
+    "unreachable",
+    "docker",
+    "wrong_arch",
+    "missing_feature",
+    "too_large",
+    "not_allowed",
+];
+/// Why a job found no place at all; any other code is shown as `unknown`.
+const NO_SLOT_CAUSES: &[&str] = &[
+    "capacity",
+    "pinning",
+    "locality",
+    "lock",
+    "maintenance",
+    "never_fits",
+];
+/// More rows than this are no list for people.
+const MAX_ROWS: usize = 40;
 /// Clocks of the two machines may differ a little; more than this is not a usable time.
 const MAX_AHEAD_SECS: i64 = 60;
 
@@ -27,6 +58,8 @@ struct RawHost {
     jobs_waiting: Option<u64>,
     reason: Option<String>,
     sampled_at: Option<String>,
+    /// Read on its own, so that a damaged extra never hides the host.
+    idle: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -34,6 +67,90 @@ struct RawView {
     schema: String,
     generated_at: String,
     hosts: Vec<RawHost>,
+    routing: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct RawRouting {
+    schema: String,
+    generated_at: String,
+    from: String,
+    to: String,
+    #[serde(flatten)]
+    figures: RoutingFigures,
+}
+
+/// Processors of the batch share that no job uses now.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IdleCpus {
+    pub usable_cpus: Option<f64>,
+    /// Free on paper, but no job may take them now, because of `blocked_by`.
+    pub blocked_cpus: Option<f64>,
+    pub blocked_by: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct JobEnds {
+    pub ok: Option<u64>,
+    pub failed: Option<u64>,
+    pub no_slot: Option<u64>,
+    pub stopped: Option<u64>,
+}
+
+/// Minutes, measured on `n` jobs.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Spread {
+    pub n: Option<u64>,
+    pub median: Option<f64>,
+    pub p90: Option<f64>,
+    pub max: Option<f64>,
+}
+
+/// A job counts once per host and reason, so rows must never be added up.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WaitedRow {
+    pub host: String,
+    pub reason: String,
+    pub jobs: Option<u64>,
+    pub minutes: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NoSlotRow {
+    pub cause: String,
+    /// The caller allowed less than 5 minutes; a remark, not a cause.
+    pub short_wait: Option<bool>,
+    pub jobs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct WaitingNow {
+    pub jobs: Option<u64>,
+    pub oldest_min: Option<f64>,
+    /// Waiting for more than 60 minutes.
+    pub starving: Option<u64>,
+}
+
+/// What the other scheduler reports about placing its jobs. Absent stays absent.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RoutingFigures {
+    pub jobs: Option<JobEnds>,
+    pub wait_min: Option<Spread>,
+    pub total_min: Option<Spread>,
+    pub waited: Option<Vec<WaitedRow>>,
+    pub no_slot: Option<Vec<NoSlotRow>>,
+    pub waiting_now: Option<WaitingNow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RoutingView {
+    /// False when the figures are unusable or stale; `figures` is then empty.
+    pub ok: bool,
+    pub age_secs: Option<i64>,
+    /// The time the figures cover.
+    pub from: Option<i64>,
+    pub to: Option<i64>,
+    pub figures: RoutingFigures,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,6 +179,8 @@ pub struct BatchHostView {
     pub reason: Option<String>,
     /// Age of the last reading of this host.
     pub age_secs: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle: Option<IdleCpus>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -71,6 +190,9 @@ pub struct BatchView {
     pub age_secs: Option<i64>,
     pub reason: Option<String>,
     pub hosts: Vec<BatchHostView>,
+    /// Absent when the writer sends no routing figures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing: Option<RoutingView>,
 }
 
 fn unknown(age_secs: Option<i64>, reason: &str) -> BatchView {
@@ -79,6 +201,85 @@ fn unknown(age_secs: Option<i64>, reason: &str) -> BatchView {
         age_secs,
         reason: Some(reason.into()),
         hosts: Vec::new(),
+        routing: None,
+    }
+}
+
+fn amount(v: Option<f64>) -> Option<f64> {
+    v.filter(|v| v.is_finite() && *v >= 0.0)
+}
+
+/// `code` when it is one of `known`, else `fallback`: only words the page can explain get there.
+fn known_code(code: &str, known: &[&str], fallback: &str) -> String {
+    if known.contains(&code) {
+        code.into()
+    } else {
+        fallback.into()
+    }
+}
+
+fn idle_view(raw: Value) -> Option<IdleCpus> {
+    let idle: IdleCpus = serde_json::from_value(raw).ok()?;
+    Some(IdleCpus {
+        usable_cpus: amount(idle.usable_cpus),
+        blocked_cpus: amount(idle.blocked_cpus),
+        blocked_by: idle
+            .blocked_by
+            .map(|r| known_code(&r, HOST_REASONS, "other")),
+    })
+}
+
+fn routing_view(raw: Value, now_epoch: i64) -> RoutingView {
+    let unusable = |age_secs| RoutingView {
+        ok: false,
+        age_secs,
+        from: None,
+        to: None,
+        figures: RoutingFigures::default(),
+    };
+    let Ok(raw) = serde_json::from_value::<RawRouting>(raw) else {
+        return unusable(None);
+    };
+    let age_secs = age_of(&raw.generated_at, now_epoch);
+    let (from, to) = (parse_rfc3339_epoch(&raw.from), parse_rfc3339_epoch(&raw.to));
+    if raw.schema != ROUTING_SCHEMA
+        || age_secs.is_none_or(|age| age > ROUTING_MAX_FRESH_SECS)
+        || !matches!((from, to), (Some(from), Some(to)) if from < to)
+    {
+        return unusable(age_secs);
+    }
+    let mut figures = raw.figures;
+    for spread in [&mut figures.wait_min, &mut figures.total_min]
+        .into_iter()
+        .flatten()
+    {
+        spread.median = amount(spread.median);
+        spread.p90 = amount(spread.p90);
+        spread.max = amount(spread.max);
+    }
+    if let Some(rows) = &mut figures.waited {
+        rows.truncate(MAX_ROWS);
+        for row in rows {
+            row.host = sanitize_short(&row.host, 32);
+            row.reason = known_code(&row.reason, HOST_REASONS, "other");
+            row.minutes = amount(row.minutes);
+        }
+    }
+    if let Some(rows) = &mut figures.no_slot {
+        rows.truncate(MAX_ROWS);
+        for row in rows {
+            row.cause = known_code(&row.cause, NO_SLOT_CAUSES, "unknown");
+        }
+    }
+    if let Some(waiting) = &mut figures.waiting_now {
+        waiting.oldest_min = amount(waiting.oldest_min);
+    }
+    RoutingView {
+        ok: true,
+        age_secs,
+        from,
+        to,
+        figures,
     }
 }
 
@@ -114,9 +315,9 @@ fn host_view(raw: RawHost, now_epoch: i64) -> Option<BatchHostView> {
             jobs_waiting: None,
             reason: None,
             age_secs,
+            idle: None,
         });
     }
-    let amount = |v: Option<f64>| v.filter(|v| v.is_finite() && *v >= 0.0);
     Some(BatchHostView {
         name,
         state,
@@ -132,6 +333,7 @@ fn host_view(raw: RawHost, now_epoch: i64) -> Option<BatchHostView> {
             .map(|r| sanitize_short(&r, 80))
             .filter(|r| !r.is_empty()),
         age_secs,
+        idle: raw.idle.and_then(idle_view),
     })
 }
 
@@ -170,5 +372,6 @@ pub fn parse_view(text: &str, now_epoch: i64) -> BatchView {
             .into_iter()
             .filter_map(|host| host_view(host, now_epoch))
             .collect(),
+        routing: raw.routing.map(|routing| routing_view(routing, now_epoch)),
     }
 }
