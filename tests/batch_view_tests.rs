@@ -267,25 +267,23 @@ fn routing_figures_are_shown_as_sent_and_unknown_codes_become_other() {
     v["routing"] = routing(NOW);
     let got = parse(&v);
     let idle = got.hosts[0].idle.as_ref().unwrap();
-    assert_eq!(
-        (idle.usable_cpus, idle.blocked_cpus),
-        (Some(0.0), Some(6.4))
-    );
-    assert_eq!(idle.blocked_by.as_deref(), Some("cpu_pressure"));
+    assert_eq!(idle.blocked_cpus, Some(6.4));
+    assert_eq!(idle.blocked_by.as_deref(), Some("server too busy"));
 
     let r = got.routing.unwrap();
     assert!(r.ok);
+    assert!(r.ends_now);
     assert_eq!((r.from, r.to), (Some(NOW - 86_430), Some(NOW - 30)));
     let f = r.figures;
     let jobs = f.jobs.unwrap();
     assert_eq!((jobs.ok, jobs.stopped), (Some(160), None));
     let (wait, total) = (f.wait_min.unwrap(), f.total_min.unwrap());
     assert_eq!((wait.n, wait.median), (Some(0), None));
-    assert_eq!((total.median, total.p90), (Some(2.5), None));
+    assert_eq!(total.median, Some(2.5));
     let reasons: Vec<_> = f.waited.unwrap().into_iter().map(|w| w.reason).collect();
-    assert_eq!(reasons, ["memory_full", "other"]);
+    assert_eq!(reasons, ["all memory taken", "other reason"]);
     let causes: Vec<_> = f.no_slot.unwrap().into_iter().map(|n| n.cause).collect();
-    assert_eq!(causes, ["capacity", "unknown"]);
+    assert_eq!(causes, ["reason not recorded", "everything was full"]);
 }
 
 #[test]
@@ -321,4 +319,58 @@ fn unusable_routing_figures_are_unknown_and_leave_the_hosts_alone() {
         None,
         "a writer without routing figures is no fault"
     );
+}
+
+#[test]
+fn routing_future_window_end_is_unusable() {
+    let mut r = routing(NOW);
+    r["from"] = json!(iso(NOW - 3_600));
+    r["to"] = json!(iso(NOW + 3_600));
+    let mut v = view(NOW, vec![host("netcup", NOW)]);
+    v["routing"] = r;
+    let got = parse(&v).routing.unwrap();
+    assert!(!got.ok, "a future window end must be rejected");
+    assert!(!got.ends_now);
+}
+
+#[test]
+fn routing_old_window_marks_ends_now_false() {
+    let mut r = routing(NOW);
+    r["from"] = json!(iso(NOW - 40 * 86_400));
+    r["to"] = json!(iso(NOW - 39 * 86_400));
+    let mut v = view(NOW, vec![host("netcup", NOW)]);
+    v["routing"] = r;
+    let got = parse(&v).routing.unwrap();
+    assert!(got.ok);
+    assert!(
+        !got.ends_now,
+        "a window ending 39 days ago does not end now"
+    );
+}
+
+#[test]
+fn waited_rows_are_sorted_by_minutes_descending_before_truncating() {
+    let mut r = routing(NOW);
+    let mut rows: Vec<Value> = (0..41)
+        .map(|i| {
+            json!({
+                "host": format!("h{i}"),
+                "reason": "memory_full",
+                "jobs": i + 1,
+                "minutes": i + 1,
+            })
+        })
+        .collect();
+    rows.push(json!({"host": "h_unknown", "reason": "disk", "jobs": 9, "minutes": null}));
+    r["waited"] = Value::Array(rows);
+    let mut v = view(NOW, vec![host("netcup", NOW)]);
+    v["routing"] = r;
+    let got = parse(&v).routing.unwrap();
+    assert!(got.ok);
+    let waited = got.figures.waited.unwrap();
+    assert_eq!(waited.len(), 40);
+    assert_eq!(waited[0].host, "h40");
+    assert_eq!(waited[0].minutes, Some(41.0));
+    assert_eq!(waited[39].host, "h1");
+    assert_eq!(waited[39].minutes, Some(2.0));
 }

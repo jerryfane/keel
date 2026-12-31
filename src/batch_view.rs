@@ -16,30 +16,30 @@ pub const MAX_FRESH_SECS: i64 = 600;
 pub const ROUTING_SCHEMA: &str = "fleetup.batch-routing/1";
 /// The routing figures are renewed less often than the view that carries them.
 pub const ROUTING_MAX_FRESH_SECS: i64 = 1_200;
-/// Why a host did not take a job at some moment; any other code is shown as `other`.
-const HOST_REASONS: &[&str] = &[
-    "cpu_full",
-    "memory_full",
-    "host_memory",
-    "cpu_pressure",
-    "disk",
-    "line",
-    "closed",
-    "unreachable",
-    "docker",
-    "wrong_arch",
-    "missing_feature",
-    "too_large",
-    "not_allowed",
+/// Why a host did not take a job at some moment; any other code becomes `other reason`.
+const HOST_REASONS: &[(&str, &str)] = &[
+    ("cpu_full", "all processors taken"),
+    ("memory_full", "all memory taken"),
+    ("host_memory", "server itself short of memory"),
+    ("cpu_pressure", "server too busy"),
+    ("disk", "disk too full"),
+    ("line", "room kept for an older job"),
+    ("closed", "closed for new jobs"),
+    ("unreachable", "not reachable"),
+    ("docker", "Docker not ready"),
+    ("wrong_arch", "wrong kind of processor"),
+    ("missing_feature", "something the job needs is missing"),
+    ("too_large", "the job is too large for it"),
+    ("not_allowed", "the job may only run elsewhere"),
 ];
-/// Why a job found no place at all; any other code is shown as `unknown`.
-const NO_SLOT_CAUSES: &[&str] = &[
-    "capacity",
-    "pinning",
-    "locality",
-    "lock",
-    "maintenance",
-    "never_fits",
+/// Why a job found no place at all; any other code becomes `reason not recorded`.
+const NO_SLOT_CAUSES: &[(&str, &str)] = &[
+    ("capacity", "everything was full"),
+    ("pinning", "the job may only run on certain servers"),
+    ("locality", "its files are only on one server"),
+    ("lock", "another job held what it needed"),
+    ("maintenance", "maintenance"),
+    ("never_fits", "too large for every server"),
 ];
 /// More rows than this are no list for people.
 const MAX_ROWS: usize = 40;
@@ -83,7 +83,6 @@ struct RawRouting {
 /// Processors of the batch share that no job uses now.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IdleCpus {
-    pub usable_cpus: Option<f64>,
     /// Free on paper, but no job may take them now, because of `blocked_by`.
     pub blocked_cpus: Option<f64>,
     pub blocked_by: Option<String>,
@@ -104,6 +103,12 @@ pub struct Spread {
     pub median: Option<f64>,
     pub p90: Option<f64>,
     pub max: Option<f64>,
+}
+
+/// Median duration in minutes (only the usual time is shown).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TotalMin {
+    pub median: Option<f64>,
 }
 
 /// A job counts once per host and reason, so rows must never be added up.
@@ -136,7 +141,7 @@ pub struct WaitingNow {
 pub struct RoutingFigures {
     pub jobs: Option<JobEnds>,
     pub wait_min: Option<Spread>,
-    pub total_min: Option<Spread>,
+    pub total_min: Option<TotalMin>,
     pub waited: Option<Vec<WaitedRow>>,
     pub no_slot: Option<Vec<NoSlotRow>>,
     pub waiting_now: Option<WaitingNow>,
@@ -150,6 +155,8 @@ pub struct RoutingView {
     /// The time the figures cover.
     pub from: Option<i64>,
     pub to: Option<i64>,
+    /// True when `to` lies within the freshness window of now.
+    pub ends_now: bool,
     pub figures: RoutingFigures,
 }
 
@@ -209,23 +216,22 @@ fn amount(v: Option<f64>) -> Option<f64> {
     v.filter(|v| v.is_finite() && *v >= 0.0)
 }
 
-/// `code` when it is one of `known`, else `fallback`: only words the page can explain get there.
-fn known_code(code: &str, known: &[&str], fallback: &str) -> String {
-    if known.contains(&code) {
-        code.into()
-    } else {
-        fallback.into()
-    }
+/// Plain wording for `code`, or `fallback` when it is unknown.
+fn known_text(code: &str, known: &[(&str, &str)], fallback: &str) -> String {
+    known
+        .iter()
+        .find_map(|&(k, text)| (k == code).then_some(text))
+        .unwrap_or(fallback)
+        .into()
 }
 
 fn idle_view(raw: Value) -> Option<IdleCpus> {
     let idle: IdleCpus = serde_json::from_value(raw).ok()?;
     Some(IdleCpus {
-        usable_cpus: amount(idle.usable_cpus),
         blocked_cpus: amount(idle.blocked_cpus),
         blocked_by: idle
             .blocked_by
-            .map(|r| known_code(&r, HOST_REASONS, "other")),
+            .map(|r| known_text(&r, HOST_REASONS, "other reason")),
     })
 }
 
@@ -235,6 +241,7 @@ fn routing_view(raw: Value, now_epoch: i64) -> RoutingView {
         age_secs,
         from: None,
         to: None,
+        ends_now: false,
         figures: RoutingFigures::default(),
     };
     let Ok(raw) = serde_json::from_value::<RawRouting>(raw) else {
@@ -242,33 +249,43 @@ fn routing_view(raw: Value, now_epoch: i64) -> RoutingView {
     };
     let age_secs = age_of(&raw.generated_at, now_epoch);
     let (from, to) = (parse_rfc3339_epoch(&raw.from), parse_rfc3339_epoch(&raw.to));
+    let to_age = age_of(&raw.to, now_epoch);
     if raw.schema != ROUTING_SCHEMA
         || age_secs.is_none_or(|age| age > ROUTING_MAX_FRESH_SECS)
+        || to_age.is_none()
         || !matches!((from, to), (Some(from), Some(to)) if from < to)
     {
         return unusable(age_secs);
     }
+    let ends_now = to_age.is_some_and(|age| age <= ROUTING_MAX_FRESH_SECS);
     let mut figures = raw.figures;
-    for spread in [&mut figures.wait_min, &mut figures.total_min]
-        .into_iter()
-        .flatten()
-    {
+    if let Some(spread) = &mut figures.wait_min {
         spread.median = amount(spread.median);
         spread.p90 = amount(spread.p90);
         spread.max = amount(spread.max);
     }
+    if let Some(total) = &mut figures.total_min {
+        total.median = amount(total.median);
+    }
     if let Some(rows) = &mut figures.waited {
-        rows.truncate(MAX_ROWS);
-        for row in rows {
+        for row in rows.iter_mut() {
             row.host = sanitize_short(&row.host, 32);
-            row.reason = known_code(&row.reason, HOST_REASONS, "other");
+            row.reason = known_text(&row.reason, HOST_REASONS, "other reason");
             row.minutes = amount(row.minutes);
         }
+        rows.sort_by(|a, b| match (a.minutes, b.minutes) {
+            (Some(x), Some(y)) => y.total_cmp(&x),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        });
+        rows.truncate(MAX_ROWS);
     }
     if let Some(rows) = &mut figures.no_slot {
+        rows.sort_by_key(|a| std::cmp::Reverse(a.jobs));
         rows.truncate(MAX_ROWS);
         for row in rows {
-            row.cause = known_code(&row.cause, NO_SLOT_CAUSES, "unknown");
+            row.cause = known_text(&row.cause, NO_SLOT_CAUSES, "reason not recorded");
         }
     }
     if let Some(waiting) = &mut figures.waiting_now {
@@ -279,6 +296,7 @@ fn routing_view(raw: Value, now_epoch: i64) -> RoutingView {
         age_secs,
         from,
         to,
+        ends_now,
         figures,
     }
 }
