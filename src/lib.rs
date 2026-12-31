@@ -1,7 +1,8 @@
 pub mod batch_view;
 pub mod config;
 pub mod console;
-mod cpu;
+pub mod cpu;
+mod cpu_load;
 pub mod gateway;
 pub mod insights;
 mod job_key;
