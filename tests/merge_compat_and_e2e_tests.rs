@@ -7,20 +7,21 @@ use keel::config::{KeelConfig, NodeConfig, NodeKind, Priority};
 use keel::cpu::{CpuPool, CpuRequest, CpuSnapshot};
 use keel::jobs::{waiter_liveness, JobRecord, Liveness};
 use keel::queue::{run_lease, GpuMode, RunOptions, TicketMeta};
-use keel::receipts::{self, Filter};
+use keel::receipts::{self, Filter, Liveness as ReceiptLiveness, RunStatus, WaitCause};
 use keel::status::format_status_compact;
 use keel::telemetry::{
-    is_lease_pid_alive, open_keel_db, proc_birth, ActiveLeaseEntry, KeelState, NodeSnapshot,
-    WorthItSummary,
+    collect_once, is_lease_pid_alive, open_keel_db, proc_birth, ActiveLeaseEntry, KeelState,
+    NodeSnapshot, WorthItSummary,
 };
 use keel::web::start_web_server;
 use rusqlite::params;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
-use std::process::Command;
+use std::os::unix::fs::PermissionsExt;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 fn stamp(epoch: i64) -> String {
@@ -312,7 +313,7 @@ fn missing_cpu_reading_falls_back_to_reservation_budget_and_omits_status_cores()
             name: "local".into(),
             lock_target: "local".into(),
             cpu_cores: Some(8),
-            min_free_cpu_cores: Some(2),
+            min_free_cpu_cores: Some(0),
             ..NodeConfig::default()
         }],
         ..KeelConfig::default()
@@ -519,7 +520,7 @@ async fn combined_e2e_cpu_job_receipt_measured_load_and_page_data() {
             lock_target: "local".into(),
             short_name: Some("LOC".into()),
             cpu_cores: Some(8),
-            min_free_cpu_cores: Some(2),
+            min_free_cpu_cores: Some(0),
             ..NodeConfig::default()
         }],
         batch_view_path: None,
@@ -652,7 +653,7 @@ async fn combined_e2e_cpu_job_receipt_measured_load_and_page_data() {
     assert_eq!(run_lease(&cfg, &opts_old).unwrap(), 0);
     assert_eq!(fs::read_to_string(&legacy_file).unwrap(), "unset");
 
-    // Verify receipts exist for both runs.
+    // Verify receipts exist for both runs, with cpu recorded only for the --cpu run.
     let receipt_report = receipts::find(&cfg, &Filter::default(), 20).unwrap();
     assert!(
         receipt_report.unreadable.is_empty(),
@@ -660,6 +661,23 @@ async fn combined_e2e_cpu_job_receipt_measured_load_and_page_data() {
         receipt_report.unreadable
     );
     assert_eq!(receipt_report.receipts.len(), 2);
+    let cpu_receipt = receipt_report
+        .receipts
+        .iter()
+        .find(|v| v.receipt.owner == "e2e-cpu-job")
+        .expect("cpu receipt");
+    assert_eq!(cpu_receipt.receipt.request.cpu, Some(CpuRequest::Cores(2)));
+    assert_eq!(
+        cpu_receipt.receipt.grant.as_ref().and_then(|g| g.cpu),
+        Some(2)
+    );
+    let old_receipt = receipt_report
+        .receipts
+        .iter()
+        .find(|v| v.receipt.owner == "e2e-old-style-job")
+        .expect("old-style receipt");
+    assert_eq!(old_receipt.receipt.request.cpu, None);
+    assert_eq!(old_receipt.receipt.grant.as_ref().and_then(|g| g.cpu), None);
 
     // Case A: batch view feed absent.
     let server_absent = start_web_server(Arc::new(cfg.clone()), "127.0.0.1:0", false)
@@ -768,4 +786,498 @@ async fn combined_e2e_cpu_job_receipt_measured_load_and_page_data() {
         });
         fs::write(&out_path, serde_json::to_string_pretty(&summary).unwrap()).unwrap();
     }
+}
+
+#[test]
+fn legacy_unfinished_receipt_with_live_pid_is_reported_alive() {
+    let dir = TempDir::new().unwrap();
+    let now = Utc::now().timestamp();
+    let mut cfg = KeelConfig {
+        state_dir: dir.path().to_path_buf(),
+        lock_dir: dir.path().join("locks"),
+        ..KeelConfig::default()
+    };
+    cfg.normalize().unwrap();
+
+    let pid = std::process::id();
+    let old_lstart = legacy_ps_lstart(pid);
+    let receipts_dir = cfg.effective_lock_dir().join("receipts");
+    fs::create_dir_all(&receipts_dir).unwrap();
+    let running_receipt = json!({
+        "schema": "keel.attached-run-receipt/1",
+        "keel_version": "0.1.0",
+        "lease_id": "keel-0000000000000014",
+        "run_id": format!("{}-{}", now * 1000, pid),
+        "uid": unsafe { libc::getuid() },
+        "boot_id": null,
+        "owner": "legacy-live-owner",
+        "job_key_sha256": null,
+        "tags": {},
+        "state": "running",
+        "requested_at": stamp(now - 30),
+        "queue_deadline_at": null,
+        "request": {
+            "targets": ["local"],
+            "auto_place": false,
+            "gpu_mode": "none",
+            "ram_gb": 0.0,
+            "priority": "p1",
+            "interruptible": false,
+            "remote": false,
+            "max_secs": 60,
+            "queue_timeout_secs": 60
+        },
+        "waited_for": null,
+        "grant": {
+            "granted_at": stamp(now - 25),
+            "targets": ["local"],
+            "gpu_mode": "none",
+            "ram_gb": 0.0,
+            "max_secs": 60,
+            "started_at": stamp(now - 25),
+            "lease_expires_at": stamp(now + 35)
+        },
+        "supervisor": { "pid": pid, "birth": old_lstart },
+        "command": { "pid": pid, "birth": old_lstart },
+        "end": null
+    });
+    fs::write(
+        receipts_dir.join(format!("keel-0000000000000014.{}-{}.json", now * 1000, pid)),
+        running_receipt.to_string(),
+    )
+    .unwrap();
+
+    let report = receipts::find(&cfg, &Filter::default(), 10).unwrap();
+    assert!(report.unreadable.is_empty(), "{:?}", report.unreadable);
+    assert_eq!(report.receipts.len(), 1);
+    let view = &report.receipts[0];
+    assert_eq!(view.status, RunStatus::Running);
+    let obs = view.observed.as_ref().expect("observed liveness");
+    assert_eq!(obs.supervisor, ReceiptLiveness::Alive);
+    assert_eq!(obs.command, Some(ReceiptLiveness::Alive));
+}
+
+#[tokio::test]
+async fn collector_persists_cpu_samples_on_second_tick() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = KeelConfig {
+        state_dir: dir.path().to_path_buf(),
+        lock_dir: dir.path().join("locks"),
+        nodes: vec![NodeConfig {
+            name: "local".into(),
+            lock_target: "local".into(),
+            ..NodeConfig::default()
+        }],
+        ..KeelConfig::default()
+    };
+    cfg.normalize().unwrap();
+
+    collect_once(&cfg, true).await.unwrap();
+    // Ensure at least one kernel tick elapses before the second sample.
+    let spin_until = Instant::now() + Duration::from_millis(40);
+    while Instant::now() < spin_until {
+        std::hint::black_box(0u64.wrapping_add(1));
+    }
+    collect_once(&cfg, true).await.unwrap();
+
+    let conn = open_keel_db(&cfg.db_path(), None).unwrap();
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM cpu_samples WHERE node = 'local' AND cpu_pct >= 0.0 AND cpu_pct <= 100.0",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        count >= 1,
+        "expected collector to write at least one cpu_samples row, got {count}"
+    );
+}
+
+#[test]
+fn timeout_and_sigint_right_after_acquire_close_receipt_not_granted() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().display().to_string();
+    let cfg_path = dir.path().join("keel.toml");
+    fs::write(
+        &cfg_path,
+        format!(
+            r#"state_dir = "{root}/state"
+lock_dir = "{root}/locks"
+[[nodes]]
+name = "local"
+lock_target = "local"
+kind = "linux-nvidia"
+"#
+        ),
+    )
+    .unwrap();
+    let bin_dir = dir.path().join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let path_env = format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    // 1. Timeout right after acquire: fake nvidia-smi sleeps 0.35s per call (4 calls = 1.4s > 1s).
+    let nvsmi = bin_dir.join("nvidia-smi");
+    fs::write(
+        &nvsmi,
+        r#"#!/bin/sh
+sleep 0.35
+case "$*" in
+  *query-compute-apps*) exit 0 ;;
+  *) echo "Test GPU, 0, 35, 20, 100, 24576" ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&nvsmi, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let lease_timeout = "keel-00000000000000c1";
+    let status_timeout = Command::new(env!("CARGO_BIN_EXE_keel"))
+        .env("PATH", &path_env)
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "run",
+            "--node",
+            "local",
+            "--ram",
+            "0",
+            "--timeout",
+            "1s",
+            "--lease-id",
+            lease_timeout,
+            "--owner",
+            "worker",
+            "--",
+            "/bin/sh",
+            "-c",
+            "echo ran",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert_eq!(status_timeout.code(), Some(124));
+
+    let out = Command::new(env!("CARGO_BIN_EXE_keel"))
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "receipt",
+            lease_timeout,
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let r = &parsed["receipts"][0];
+    assert_eq!(r["status"], "closed", "{r}");
+    assert_eq!(r["receipt"]["state"], "closed", "{r}");
+    assert!(r["receipt"]["grant"].is_null(), "{r}");
+    assert_eq!(r["receipt"]["end"]["reason"], "queue_timeout", "{r}");
+    assert_eq!(r["receipt"]["end"]["keel_exit_code"], 124, "{r}");
+
+    // 2. SIGINT right after acquire: fake nvidia-smi touches a ready file on call 3 (inside live
+    // recheck, after flock) and sleeps so SIGINT lands before try_acquire returns Ready.
+    let counter_file = dir.path().join("nvsmi-count");
+    let ready_file = dir.path().join("nvsmi-ready");
+    fs::write(
+        &nvsmi,
+        format!(
+            r#"#!/bin/sh
+c=0
+if [ -f "{counter}" ]; then c=$(cat "{counter}"); fi
+c=$((c + 1))
+printf '%s' "$c" > "{counter}"
+if [ "$c" -eq 3 ]; then
+  : > "{ready}"
+  sleep 0.5
+fi
+case "$*" in
+  *query-compute-apps*) exit 0 ;;
+  *) echo "Test GPU, 0, 35, 20, 100, 24576" ;;
+esac
+"#,
+            counter = counter_file.display(),
+            ready = ready_file.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&nvsmi, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let lease_sigint = "keel-00000000000000c2";
+    let mut child = Command::new(env!("CARGO_BIN_EXE_keel"))
+        .env("PATH", &path_env)
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "run",
+            "--node",
+            "local",
+            "--ram",
+            "0",
+            "--lease-id",
+            lease_sigint,
+            "--owner",
+            "worker",
+            "--",
+            "/bin/sh",
+            "-c",
+            "sleep 5",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !ready_file.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for nvsmi call 3"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    unsafe {
+        libc::kill(child.id() as i32, libc::SIGINT);
+    }
+    let status_sigint = child.wait().unwrap();
+    assert_eq!(status_sigint.code(), Some(130));
+
+    let out = Command::new(env!("CARGO_BIN_EXE_keel"))
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "receipt",
+            lease_sigint,
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let r = &parsed["receipts"][0];
+    assert_eq!(r["status"], "closed", "{r}");
+    assert_eq!(r["receipt"]["state"], "closed", "{r}");
+    assert!(r["receipt"]["grant"].is_null(), "{r}");
+    assert_eq!(
+        r["receipt"]["end"]["reason"], "interrupted_before_grant",
+        "{r}"
+    );
+    assert_eq!(r["receipt"]["end"]["keel_exit_code"], 130, "{r}");
+}
+
+#[test]
+fn lease_id_reused_after_crash_succeeds_but_two_live_runs_are_refused() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().display().to_string();
+    let cfg_path = dir.path().join("keel.toml");
+    fs::write(
+        &cfg_path,
+        format!(
+            r#"state_dir = "{root}/state"
+lock_dir = "{root}/locks"
+[[nodes]]
+name = "local"
+lock_target = "local"
+"#
+        ),
+    )
+    .unwrap();
+
+    let lease_id = "keel-00000000000000aa";
+    let waiter_path = dir
+        .path()
+        .join("locks/waiters")
+        .join(format!("{lease_id}.json"));
+    let started_file = dir.path().join("first-started");
+
+    // 1. Start a live run with --lease-id and verify a second concurrent run is refused.
+    let mut first = Command::new(env!("CARGO_BIN_EXE_keel"))
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "run",
+            "--node",
+            "local",
+            "--gpu",
+            "none",
+            "--ram",
+            "0",
+            "--lease-id",
+            lease_id,
+            "--owner",
+            "worker",
+            "--",
+            "/bin/sh",
+            "-c",
+            &format!(": > '{}'; sleep 30", started_file.display()),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !started_file.exists() || !waiter_path.exists() {
+        assert!(Instant::now() < deadline, "timed out waiting for first run");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let dup = Command::new(env!("CARGO_BIN_EXE_keel"))
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "run",
+            "--node",
+            "local",
+            "--gpu",
+            "none",
+            "--ram",
+            "0",
+            "--lease-id",
+            lease_id,
+            "--owner",
+            "worker",
+            "--",
+            "/bin/sh",
+            "-c",
+            "echo dup",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !dup.status.success(),
+        "second live run with same lease-id must fail"
+    );
+    let dup_err = String::from_utf8_lossy(&dup.stderr);
+    assert!(
+        dup_err.contains("already has a waiter"),
+        "unexpected stderr: {dup_err}"
+    );
+
+    // 2. Kill the first supervisor with SIGKILL so its waiter file is left behind, then reuse
+    // the same --lease-id without a daemon tick -> must succeed.
+    unsafe {
+        libc::kill(first.id() as i32, libc::SIGKILL);
+    }
+    let _ = first.wait();
+    assert!(
+        waiter_path.exists(),
+        "SIGKILL should leave the stale waiter record on disk"
+    );
+
+    let after_crash = Command::new(env!("CARGO_BIN_EXE_keel"))
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "run",
+            "--node",
+            "local",
+            "--gpu",
+            "none",
+            "--ram",
+            "0",
+            "--lease-id",
+            lease_id,
+            "--owner",
+            "worker",
+            "--",
+            "/bin/sh",
+            "-c",
+            "echo recovered",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        after_crash.status.success(),
+        "rerun after crash failed: {}",
+        String::from_utf8_lossy(&after_crash.stderr)
+    );
+}
+
+#[test]
+fn cpu_wait_records_cpu_cause_and_request_grant_in_receipt() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = KeelConfig {
+        state_dir: dir.path().to_path_buf(),
+        lock_dir: dir.path().join("locks"),
+        nodes: vec![NodeConfig {
+            name: "local".into(),
+            lock_target: "local".into(),
+            cpu_cores: Some(1),
+            min_free_cpu_cores: Some(0),
+            ..NodeConfig::default()
+        }],
+        ..KeelConfig::default()
+    };
+    cfg.normalize().unwrap();
+
+    let gate = dir.path().join("cpu-gate");
+    let holder_started = dir.path().join("holder-started");
+    let holder_cfg = cfg.clone();
+    let holder_gate = gate.clone();
+    let holder_started_clone = holder_started.clone();
+    let t_holder = std::thread::spawn(move || {
+        let opts = base_run_opts(
+            "local",
+            "cpu-holder",
+            CpuRequest::Cores(1),
+            vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                format!(
+                    ": > '{}'; while [ ! -f '{}' ]; do sleep 0.05; done",
+                    holder_started_clone.display(),
+                    holder_gate.display()
+                ),
+            ],
+        );
+        run_lease(&holder_cfg, &opts).unwrap()
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !holder_started.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for cpu holder"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let waiter_cfg = cfg.clone();
+    let t_waiter = std::thread::spawn(move || {
+        let mut opts = base_run_opts(
+            "local",
+            "cpu-waiter",
+            CpuRequest::Cores(1),
+            vec!["/bin/sh".into(), "-c".into(), "true".into()],
+        );
+        opts.lease_id = Some("keel-00000000000000bb".into());
+        run_lease(&waiter_cfg, &opts).unwrap()
+    });
+
+    // Let the waiter observe the CPU budget wait before releasing the holder.
+    std::thread::sleep(Duration::from_millis(500));
+    fs::write(&gate, "go").unwrap();
+
+    assert_eq!(t_holder.join().unwrap(), 0);
+    assert_eq!(t_waiter.join().unwrap(), 0);
+
+    let report = receipts::find(&cfg, &Filter::default(), 20).unwrap();
+    assert!(report.unreadable.is_empty(), "{:?}", report.unreadable);
+    let waiter = report
+        .receipts
+        .iter()
+        .find(|v| v.receipt.lease_id == "keel-00000000000000bb")
+        .expect("waiter receipt");
+    assert_eq!(waiter.receipt.request.cpu, Some(CpuRequest::Cores(1)));
+    assert_eq!(waiter.receipt.grant.as_ref().and_then(|g| g.cpu), Some(1));
+    assert_eq!(waiter.receipt.waited_for, Some(WaitCause::Cpu));
 }

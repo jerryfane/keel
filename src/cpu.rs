@@ -299,14 +299,14 @@ pub(crate) fn runs_nice(request: CpuRequest, gpu: GpuMode, priority: Priority) -
 
 /// Cumulative kernel CPU ticks across a set of cores. Both counters may wrap.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct Ticks {
-    idle: u32,
-    busy: u32,
+pub(crate) struct Ticks {
+    pub(crate) idle: u32,
+    pub(crate) busy: u32,
 }
 
 impl Ticks {
     /// Share of all core time since `before` that was idle.
-    fn idle_share(self, before: Self) -> Option<f64> {
+    pub(crate) fn idle_share(self, before: Self) -> Option<f64> {
         let idle = f64::from(self.idle.wrapping_sub(before.idle));
         let busy = f64::from(self.busy.wrapping_sub(before.busy));
         // `iowait` may step backwards, which reads as a huge wrapped difference: no sample.
@@ -364,7 +364,7 @@ impl Ticks {
     ///
     /// Read per core: macOS serves the host-wide total from a rate-limited cache.
     #[cfg(target_os = "macos")]
-    fn now() -> Option<(Self, u32)> {
+    pub(crate) fn now() -> Option<(Self, u32)> {
         let (mut cpus, mut len) = (0, 0);
         let mut info: libc::processor_info_array_t = std::ptr::null_mut();
         let result = crate::memory::with_mach_host(|host| unsafe {
@@ -396,7 +396,7 @@ impl Ticks {
     }
 
     #[cfg(not(target_os = "macos"))]
-    fn now() -> Option<(Self, u32)> {
+    pub(crate) fn now() -> Option<(Self, u32)> {
         let status = std::fs::read_to_string("/proc/self/status").ok()?;
         let mut lines = status.lines();
         let allowed = lines.find_map(|l| l.strip_prefix("Cpus_allowed_list:"))?;

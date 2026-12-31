@@ -13,7 +13,7 @@ use crate::memory;
 pub use crate::notify::NotifyHook;
 use crate::notify::{self, NoticeContext};
 use crate::receipts::{
-    self, EndReason, Ended, Ending, NewReceipt, ReceiptWriter, Release, Request, WaitLog,
+    self, EndReason, Ended, Ending, NewReceipt, ReceiptWriter, Release, Request, WaitCause, WaitLog,
 };
 pub use crate::scheduler::{
     check_pause_window_fit, decide, decide_single_request, effective_priority, verify_ram_budget,
@@ -1714,6 +1714,7 @@ impl PreparedRun {
                 auto_place: self.auto_place,
                 gpu_mode: self.gpu_mode,
                 ram_gb: self.ram_gb,
+                cpu: (!self.cpu.is_none()).then_some(self.cpu),
                 priority: self.priority,
                 interruptible: self.interruptible,
                 remote: self.remote,
@@ -1822,7 +1823,11 @@ struct AcquiredLease {
 
 enum AcquireOutcome {
     Ready(AcquiredLease),
-    Wait { reason: String, backoff: Duration },
+    Wait {
+        reason: String,
+        cause: Option<WaitCause>,
+        backoff: Duration,
+    },
     Fatal(String),
 }
 
@@ -1831,6 +1836,7 @@ impl From<cpu::Denied> for AcquireOutcome {
         match denied {
             cpu::Denied::Wait(reason) => AcquireOutcome::Wait {
                 reason,
+                cause: Some(WaitCause::Cpu),
                 backoff: Duration::from_secs(1),
             },
             cpu::Denied::Never(reason) => AcquireOutcome::Fatal(reason),
@@ -2184,12 +2190,14 @@ fn fence_check(cfg: &KeelConfig, targets: &[String]) -> Option<AcquireOutcome> {
                         "{target} fenced by unverified remote scope {} on {} (lease {})",
                         rec.unit, rec.host, rec.lease_id
                     ),
+                    cause: Some(WaitCause::Machine),
                     backoff: Duration::from_secs(1),
                 });
             }
             Err(detail) => {
                 return Some(AcquireOutcome::Wait {
                     reason: format!("{target} fenced by {detail}"),
+                    cause: Some(WaitCause::Machine),
                     backoff: Duration::from_secs(1),
                 });
             }
@@ -2243,6 +2251,7 @@ fn cheap_contention_check(
                 }
                 return Some(AcquireOutcome::Wait {
                     reason: format!("{} GPU lock is busy", layout.target),
+                    cause: Some(WaitCause::AnotherRun),
                     backoff: Duration::from_millis(200),
                 });
             }
@@ -2263,6 +2272,7 @@ fn cheap_contention_check(
                     // here would kill an aged P2 as soon as it finally starts.
                     return Some(AcquireOutcome::Wait {
                         reason: format!("{} queued behind {}", layout.target, ahead.owner),
+                        cause: Some(WaitCause::AnotherRun),
                         backoff: Duration::from_millis(200),
                     });
                 }
@@ -2282,6 +2292,7 @@ fn memory_hold(cfg: &KeelConfig, prep: &PreparedRun) -> Option<AcquireOutcome> {
             if let Err(reason) = memory::check_hold(cfg, node) {
                 return Some(AcquireOutcome::Wait {
                     reason,
+                    cause: Some(WaitCause::Memory),
                     backoff: Duration::from_secs(2),
                 });
             }
@@ -2331,8 +2342,11 @@ fn try_acquire_once(
             if !prep.non_preempting {
                 send_yield_signals(cfg, prep, layouts, &snapshot, &yield_signals);
             }
+            let reason = reason.to_string();
+            let cause = WaitCause::of(&reason);
             return AcquireOutcome::Wait {
-                reason: reason.to_string(),
+                reason,
+                cause,
                 backoff: Duration::from_millis(backoff_ms),
             };
         }
@@ -2344,6 +2358,7 @@ fn try_acquire_once(
         Ok(None) => {
             return AcquireOutcome::Wait {
                 reason: "GPU lock busy".into(),
+                cause: Some(WaitCause::AnotherRun),
                 backoff: Duration::from_millis(150),
             }
         }
@@ -2363,6 +2378,7 @@ fn try_acquire_once(
                 if !live.reachable {
                     return AcquireOutcome::Wait {
                         reason: format!("{target} is unreachable"),
+                        cause: Some(WaitCause::Machine),
                         backoff: Duration::from_secs(1),
                     };
                 }
@@ -2371,6 +2387,7 @@ fn try_acquire_once(
                         reason: live
                             .external_manual_reason
                             .unwrap_or_else(|| format!("external/manual GPU activity on {target}")),
+                        cause: Some(WaitCause::OutsideWork),
                         backoff: Duration::from_secs(1),
                     };
                 }
@@ -2397,6 +2414,7 @@ fn try_acquire_once(
             Err(reason) => {
                 return AcquireOutcome::Wait {
                     reason,
+                    cause: Some(WaitCause::Memory),
                     backoff: Duration::from_secs(1),
                 }
             }
@@ -2429,6 +2447,7 @@ fn try_acquire_once(
                 Err(reason) => {
                     return AcquireOutcome::Wait {
                         reason,
+                        cause: Some(WaitCause::PauseWindow),
                         backoff: Duration::from_secs(2),
                     }
                 }
@@ -2454,6 +2473,7 @@ fn try_acquire_once(
             Err(reason) => {
                 return AcquireOutcome::Wait {
                     reason,
+                    cause: Some(WaitCause::PauseWindow),
                     backoff: Duration::from_secs(1),
                 }
             }
@@ -2486,6 +2506,7 @@ fn sibling_fence(cfg: &KeelConfig, prep: &PreparedRun) -> Option<AcquireOutcome>
                     "cores on {} may still be used by remote scope {} (lease {})",
                     rec.host, rec.unit, rec.lease_id
                 ),
+                cause: Some(WaitCause::Machine),
                 backoff: Duration::from_secs(1),
             })
         })
@@ -2537,10 +2558,14 @@ fn acquire_loop(
         match try_acquire(cfg, prep, layouts, tickets, &mut claim) {
             AcquireOutcome::Ready(acquired) => return Ok(acquired),
             AcquireOutcome::Fatal(err) => return Err(AcquireExit::Error(err)),
-            AcquireOutcome::Wait { reason, backoff } => {
+            AcquireOutcome::Wait {
+                reason,
+                cause,
+                backoff,
+            } => {
                 if reason != last_reason {
                     eprintln!("[keel] {}: waiting ({reason})", prep.lease_id);
-                    waits.held_by(&reason);
+                    waits.held_by(cause);
                     last_reason = reason;
                     consecutive_same_wait = 0;
                 } else {
@@ -2573,6 +2598,7 @@ fn acquire_auto(
     let mut claims: Vec<CpuClaim> = candidates.iter().map(|_| CpuClaim::at(position)).collect();
     let mut next_try = vec![Instant::now(); candidates.len()];
     let mut reasons = vec![String::new(); candidates.len()];
+    let mut causes = vec![None; candidates.len()];
     let mut last_summary = String::new();
     let result = 'acquire: loop {
         let state = (!prep.no_preflight)
@@ -2615,12 +2641,18 @@ fn acquire_auto(
                     won = Some((i, acquired));
                     break;
                 }
-                AcquireOutcome::Wait { reason, backoff } => {
+                AcquireOutcome::Wait {
+                    reason,
+                    cause,
+                    backoff,
+                } => {
                     next_try[i] = Instant::now() + backoff.max(Duration::from_millis(200));
                     reasons[i] = reason;
+                    causes[i] = cause;
                 }
                 AcquireOutcome::Fatal(reason) => {
                     reasons[i] = reason;
+                    causes[i] = None;
                     failed.push(i);
                 }
             }
@@ -2647,6 +2679,7 @@ fn acquire_auto(
             }
             claims.remove(i);
             next_try.remove(i);
+            causes.remove(i);
             last_failure = reasons.remove(i);
             eprintln!(
                 "[keel] {}: {} can never take this lease ({last_failure})",
@@ -2667,7 +2700,7 @@ fn acquire_auto(
             .join("; ");
         if summary != last_summary {
             eprintln!("[keel] {}: waiting ({summary})", prep.lease_id);
-            waits.held_by(&summary);
+            waits.held_by(causes.iter().flatten().next().copied());
             last_summary = summary;
         }
         let wake = next_try.iter().min().copied().unwrap_or_else(Instant::now);
@@ -3185,7 +3218,13 @@ fn write_waiter_record(cfg: &KeelConfig, prep: &PreparedRun) -> Result<WaiterRec
     let _lock = lock_shared_file(&dir.join(".register.lock"), gid)
         .map_err(|e| format!("lock waiters: {e}"))?;
     if path.try_exists().map_err(|e| e.to_string())? {
-        return Err(format!("lease {} already has a waiter", prep.lease_id));
+        let existing_dead = fs::read(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<WaiterRecord>(&raw).ok())
+            .is_some_and(|existing| waiter_is_dead(existing.pid, &existing.birth));
+        if !existing_dead {
+            return Err(format!("lease {} already has a waiter", prep.lease_id));
+        }
     }
     atomic_write(&path, &body, 0o644)?;
     safe_group_perms(&path, 0o644, gid);
@@ -3559,25 +3598,28 @@ fn run_lease_inner(
     if let Some(r) = &mut receipt {
         r.waited_for(waits.longest());
     }
+    let close_before_grant = |receipt: Option<ReceiptWriter>, code: i32| {
+        if let Some(r) = receipt {
+            let (reason, detail) = if code == EXIT_TIMEOUT {
+                (EndReason::QueueTimeout, "no lease within the queue timeout")
+            } else {
+                (
+                    EndReason::InterruptedBeforeGrant,
+                    "signalled while waiting in the queue",
+                )
+            };
+            r.close(
+                Ending::without_command(reason, Some(code), detail),
+                Release::NotGranted,
+            );
+        }
+    };
     let acquired = match acquired {
         Ok(a) => a,
         // Leave the queue before reporting, so the job never shows as both queued and closed.
         Err(AcquireExit::ExitCode(code)) => {
             drop(tickets);
-            if let Some(r) = receipt.take() {
-                let (reason, detail) = if code == EXIT_TIMEOUT {
-                    (EndReason::QueueTimeout, "no lease within the queue timeout")
-                } else {
-                    (
-                        EndReason::InterruptedBeforeGrant,
-                        "signalled while waiting in the queue",
-                    )
-                };
-                r.close(
-                    Ending::without_command(reason, Some(code), detail),
-                    Release::NotGranted,
-                );
-            }
+            close_before_grant(receipt.take(), code);
             return Ok(close_before_start(cfg, &prep, code, notify_hook));
         }
         Err(AcquireExit::Error(e)) => {
@@ -3592,14 +3634,18 @@ fn run_lease_inner(
             return Err(e);
         }
     };
-    if let Some(r) = &mut receipt {
-        r.granted(&prep.targets, acquired.effective_max_secs);
-    }
-
     if let Some(code) = prep.queue_exit() {
         drop(acquired);
         drop(tickets);
+        close_before_grant(receipt.take(), code);
         return Ok(close_before_start(cfg, &prep, code, notify_hook));
+    }
+    if let Some(r) = &mut receipt {
+        r.granted(
+            &prep.targets,
+            acquired.effective_max_secs,
+            acquired.cpu.cores(),
+        );
     }
     let start_ts = Utc::now().timestamp();
     let max_until = lease_deadline(start_ts, acquired.effective_max_secs);
