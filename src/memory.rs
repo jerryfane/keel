@@ -302,12 +302,13 @@ pub(crate) fn check_admission(
     for sibling in std::iter::once(first).chain(hosts) {
         baseline = baseline.max(sibling.resident_baseline_gb);
         for entry in read_reservation_entries(cfg.effective_lock_dir(), &sibling.lock_target)? {
+            let key = (entry.lease_id.clone(), entry.pid);
             if entry.ram_gb > 0.0
                 && !matches!(admission, Admission::Reserve(id, pid) if entry.lease_id == id && entry.pid == pid)
-                && !reservations.contains_key(&entry.lease_id)
+                && !reservations.contains_key(&key)
                 && crate::queue::reservation_alive(&entry)
             {
-                reservations.insert(entry.lease_id.clone(), entry);
+                reservations.insert(key, entry);
             }
         }
     }

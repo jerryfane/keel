@@ -20,7 +20,7 @@ keel receipt --limit 5                # the newest runs
 
 Reading changes nothing. The output is JSON, newest run first:
 
-- `receipts[].receipt`: the stored receipt, unchanged.
+- `receipts[].receipt`: the stored receipt (a legacy `"waited_for": "cpu"` is normalized to `"wait_cause": "cpu"`).
 - `receipts[].status`: `requested`, `granted`, `running`, `closed` or `unknown`.
 - `receipts[].observed`: only for unfinished receipts. What this read saw: whether the supervisor
   and the command are `alive`, `gone` or `unverifiable`. It is not stored.
@@ -54,6 +54,7 @@ your own account in the configured lock directory.
 | `tags` | Labels given with `keel run --tag NAME=VALUE`, such as a campaign, trial or attempt. Keel gives them no meaning. Up to 16, each name once. |
 | `request` | What was asked, including `cpu` (`--cpu`, when given), `max_secs` (`--max`) and `queue_timeout_secs` (`--timeout`). 0 means no limit. |
 | `requested_at`, `queue_deadline_at` | When the run asked, and until when it would wait in the queue. **This is not a lease expiry.** |
+| `waited_for`, `wait_cause` | What kept the run waiting longest, when it waited. Legacy causes are stored in `waited_for`; newer causes such as `cpu` are stored in `wait_cause` so older binaries ignore the unknown field. Read `wait_cause` first, and `waited_for` otherwise. |
 | `grant` | Null until the lease was acquired. Then the targets, GPU mode, RAM, CPU cores (when reserved) and run limit actually granted. A pause window can make `grant.max_secs` shorter than `request.max_secs`. |
 | `grant.granted_at` | Read from the clock right after the lease was acquired, before the command starts. |
 | `grant.started_at` | Read right after the command was started. The run limit counts from here, not from `granted_at`. |

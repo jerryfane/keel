@@ -99,19 +99,18 @@ pub enum WaitCause {
 }
 
 impl WaitCause {
-    pub const ALL: [Self; 7] = [
-        Self::AnotherRun,
-        Self::OutsideWork,
-        Self::Memory,
-        Self::Cpu,
-        Self::PauseWindow,
-        Self::Heat,
-        Self::Machine,
-    ];
-
     /// Causes known to older `keel.attached-run-receipt/1` readers (before `cpu` was added).
+    /// Listed positively so any future variant goes to `wait_cause` by default.
     fn is_legacy(self) -> bool {
-        !matches!(self, Self::Cpu)
+        matches!(
+            self,
+            Self::AnotherRun
+                | Self::OutsideWork
+                | Self::Memory
+                | Self::PauseWindow
+                | Self::Heat
+                | Self::Machine
+        )
     }
 }
 
@@ -252,7 +251,6 @@ pub struct End {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(from = "ReceiptWire", into = "ReceiptWire")]
 pub struct Receipt {
     pub schema: String,
     pub keel_version: String,
@@ -275,6 +273,7 @@ pub struct Receipt {
     pub request: Request,
     /// What the run waited for longest; absent when it did not wait, when the reason was not
     /// known, and in receipts of older versions.
+    #[serde(flatten, with = "wait_cause_fields")]
     pub waited_for: Option<WaitCause>,
     pub grant: Option<Grant>,
     pub supervisor: ProcessRef,
@@ -282,95 +281,50 @@ pub struct Receipt {
     pub end: Option<End>,
 }
 
-/// Wire representation of `Receipt`: legacy wait causes go in `waited_for`, while newer causes
+/// Wire helper for `Receipt::waited_for`: legacy causes go in `waited_for`, while newer causes
 /// such as `cpu` go in `wait_cause` so older binaries ignore the unknown field instead of
 /// rejecting the receipt.
-#[derive(Serialize, Deserialize)]
-struct ReceiptWire {
-    schema: String,
-    keel_version: String,
-    lease_id: String,
-    run_id: String,
-    uid: u32,
-    boot_id: Option<String>,
-    owner: String,
-    job_key_sha256: Option<String>,
-    tags: BTreeMap<String, String>,
-    state: ReceiptState,
-    requested_at: String,
-    queue_deadline_at: Option<String>,
-    request: Request,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_opt_wait_cause"
-    )]
-    waited_for: Option<WaitCause>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_opt_wait_cause"
-    )]
-    wait_cause: Option<WaitCause>,
-    grant: Option<Grant>,
-    supervisor: ProcessRef,
-    command: Option<ProcessRef>,
-    end: Option<End>,
-}
+mod wait_cause_fields {
+    use super::{deserialize_opt_wait_cause, WaitCause};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-impl From<Receipt> for ReceiptWire {
-    fn from(r: Receipt) -> Self {
-        let (waited_for, wait_cause) = match r.waited_for {
+    #[derive(Serialize, Deserialize)]
+    struct Fields {
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_opt_wait_cause"
+        )]
+        waited_for: Option<WaitCause>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_opt_wait_cause"
+        )]
+        wait_cause: Option<WaitCause>,
+    }
+
+    pub fn serialize<S: Serializer>(
+        cause: &Option<WaitCause>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let (waited_for, wait_cause) = match *cause {
             Some(c) if c.is_legacy() => (Some(c), None),
             Some(c) => (None, Some(c)),
             None => (None, None),
         };
-        Self {
-            schema: r.schema,
-            keel_version: r.keel_version,
-            lease_id: r.lease_id,
-            run_id: r.run_id,
-            uid: r.uid,
-            boot_id: r.boot_id,
-            owner: r.owner,
-            job_key_sha256: r.job_key_sha256,
-            tags: r.tags,
-            state: r.state,
-            requested_at: r.requested_at,
-            queue_deadline_at: r.queue_deadline_at,
-            request: r.request,
+        Fields {
             waited_for,
             wait_cause,
-            grant: r.grant,
-            supervisor: r.supervisor,
-            command: r.command,
-            end: r.end,
         }
+        .serialize(serializer)
     }
-}
 
-impl From<ReceiptWire> for Receipt {
-    fn from(w: ReceiptWire) -> Self {
-        Self {
-            schema: w.schema,
-            keel_version: w.keel_version,
-            lease_id: w.lease_id,
-            run_id: w.run_id,
-            uid: w.uid,
-            boot_id: w.boot_id,
-            owner: w.owner,
-            job_key_sha256: w.job_key_sha256,
-            tags: w.tags,
-            state: w.state,
-            requested_at: w.requested_at,
-            queue_deadline_at: w.queue_deadline_at,
-            request: w.request,
-            waited_for: w.wait_cause.or(w.waited_for),
-            grant: w.grant,
-            supervisor: w.supervisor,
-            command: w.command,
-            end: w.end,
-        }
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<WaitCause>, D::Error> {
+        let fields = Fields::deserialize(deserializer)?;
+        Ok(fields.wait_cause.or(fields.waited_for))
     }
 }
 
