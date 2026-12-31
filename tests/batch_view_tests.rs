@@ -395,21 +395,75 @@ fn waited_rows_are_sorted_by_minutes_descending_before_truncating() {
     assert_eq!(waited[39].host, "h1");
     assert_eq!(waited[39].minutes, Some(2.0));
     assert_eq!(
-        got.waited_omitted,
+        got.waited_cut,
         Some(OmittedRows {
             total: 2,
             unknown: 1,
         })
     );
+    assert_eq!(got.waited_omitted, 2);
     let no_slot = got.figures.no_slot.unwrap();
     assert_eq!(no_slot.len(), 40);
     assert_eq!(no_slot[0].jobs, Some(41));
     assert_eq!(no_slot[39].jobs, Some(2));
     assert_eq!(
-        got.no_slot_omitted,
+        got.no_slot_cut,
         Some(OmittedRows {
             total: 2,
             unknown: 1,
         })
     );
+    assert_eq!(got.no_slot_omitted, 2);
+}
+
+#[test]
+fn omitted_rows_keep_numeric_totals_for_older_pages() {
+    let mut r = routing(NOW);
+    let mut rows: Vec<Value> = (0..41)
+        .map(|i| {
+            json!({
+                "host": format!("h{i}"),
+                "reason": "memory_full",
+                "jobs": i + 1,
+                "minutes": i + 1,
+            })
+        })
+        .collect();
+    rows.push(json!({"host": "h_unknown", "reason": "disk", "jobs": 9, "minutes": null}));
+    r["waited"] = Value::Array(rows);
+    let mut no_slot: Vec<Value> = (0..41)
+        .map(|i| json!({"cause": "capacity", "short_wait": false, "jobs": i + 1}))
+        .collect();
+    no_slot.push(json!({"cause": "maintenance", "short_wait": false, "jobs": null}));
+    r["no_slot"] = Value::Array(no_slot);
+    let mut v = view(NOW, vec![host("netcup", NOW)]);
+    v["routing"] = r;
+
+    let got = parse(&v).routing.unwrap();
+    let wire = serde_json::to_value(&got).unwrap();
+    assert_eq!(
+        wire["waited_omitted"],
+        json!(2),
+        "waited_omitted must stay a number for open pages across upgrades: {wire}"
+    );
+    assert_eq!(
+        wire["no_slot_omitted"],
+        json!(2),
+        "no_slot_omitted must stay a number for open pages across upgrades: {wire}"
+    );
+    assert_eq!(wire["waited_cut"], json!({"total": 2, "unknown": 1}));
+    assert_eq!(wire["no_slot_cut"], json!({"total": 2, "unknown": 1}));
+
+    let mut small = view(NOW, vec![host("netcup", NOW)]);
+    small["routing"] = routing(NOW);
+    let small_wire = serde_json::to_value(parse(&small).routing.unwrap()).unwrap();
+    let obj = small_wire.as_object().unwrap();
+    for key in [
+        "waited_omitted",
+        "no_slot_omitted",
+        "waited_cut",
+        "no_slot_cut",
+    ] {
+        assert!(!obj.contains_key(key), "unexpected {key} when nothing cut");
+    }
 }

@@ -196,7 +196,7 @@ const KINDS = { build: 'Build', simulator_ui_test: 'App test', simulator_script:
 const RESULTS = { ok: 'finished', failed: 'failed', timeout: 'ran out of time', refused: 'never got its turn', stopped: 'stopped', running: 'running', waiting: 'waiting', unknown: 'end not recorded' };
 const CAUSES = { another_run: 'another run was using it', outside_work: 'other work was on the graphics', memory: 'not enough free memory', cpu: 'not enough free processor cores', pause_window: 'a pause was planned', heat: 'the graphics were too warm', machine: 'the machine could not be reached', ci: 'other CI jobs were running', unknown: 'not recorded' };
 const title = r => r.source === 'ci' ? [KINDS[r.kind] || words(r.kind), r.part && words(r.part)].filter(Boolean).join(': ') : 'Keel run';
-const idOf = r => [r.source, r.project, r.asked, r.kind, r.part, r.start].join('|');
+const idOf = r => [r.source, r.project, r.asked, r.kind, r.part].join('|');
 
 // ---- state; range, filter and zoom live in the address ----
 let hours = 24, project = null, view = null, rep = null, now = null, skew = 0, failed = 0, contact = 0;
@@ -635,7 +635,7 @@ function batchHost(x) {
 }
 function batchRouting(r) {
   if (!r.ok) return [h('div', { class: 'h3' }, 'How long jobs waited'), h('p', { class: 'meta' }, 'Not known at the moment.')];
-  const { jobs: j, wait_min: w, total_min: all, waited, no_slot: none, waiting_now: q } = r.figures, min = m => dur(m * 60);
+  const { jobs: j, wait_min: w, total_min: all, waited, no_slot: lost, waiting_now: q } = r.figures, min = m => dur(m * 60);
   const n = (v, l, u = l) => v != null ? `${v} ${l}` : `${u}: unknown`;
   const st = (v, l, tip) => h('div', {}, h('b', {}, v != null ? min(v) : 'unknown'), h('span', { tip }, l));
   const row = (l, v) => h('div', { class: 'line', style: { minHeight: '34px', padding: '4px 8px' } }, h('span', { class: 't' }, l), h('span', { class: 'v' }, v));
@@ -653,10 +653,9 @@ function batchRouting(r) {
     ...(all?.median != null ? [st(all.median, 'usual time to the result', 'From the request until the results were back.')] : hasWait ? [st(null, 'usual time to the result', 'From the request until the results were back.')] : [])];
   const notes = [!hasWait && (w?.n === 0 ? 'No waiting time measured yet.' : 'Waiting time not known.'), !hasWait && all?.median == null && 'Time to the result not known.'].filter(Boolean);
   const why = waited && waited.slice(0, 5), cutWhy = waited ? waited.slice(5) : [];
-  const moreWhy = cutWhy.length + (r.waited_omitted?.total || 0);
-  const moreWhyUnknown = cutWhy.filter(x => x.minutes == null).length + (r.waited_omitted?.unknown || 0);
-  const lost = none;
-  const moreLost = r.no_slot_omitted?.total || 0, moreLostUnknown = r.no_slot_omitted?.unknown || 0;
+  const moreWhy = cutWhy.length + (r.waited_cut?.total || 0);
+  const moreWhyUnknown = cutWhy.filter(x => x.minutes == null).length + (r.waited_cut?.unknown || 0);
+  const moreLost = r.no_slot_cut?.total || 0, moreLostUnknown = r.no_slot_cut?.unknown || 0;
   return [h('div', { class: 'h3' }, heading), ends ? h('p', { class: 'k-n', style: { marginBottom: '12px' } }, ends) : h('p', { class: 'meta' }, 'Job counts not known.'),
     qLine,
     notes.length > 0 && h('p', { class: 'meta' }, notes.join(' ')),

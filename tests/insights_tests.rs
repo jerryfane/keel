@@ -233,3 +233,16 @@ fn usage_page_names_every_wait_cause() {
         );
     }
 }
+
+#[test]
+fn waiting_run_key_does_not_depend_on_start_time() {
+    let html = include_str!("../src/insights.html");
+    let line = html
+        .lines()
+        .find(|l| l.trim_start().starts_with("const idOf ="))
+        .expect("idOf missing from insights.html");
+    assert!(
+        !line.contains(".start"),
+        "idOf must not include r.start or focus on a waiting run is lost when it starts: {line}"
+    );
+}
