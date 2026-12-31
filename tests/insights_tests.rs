@@ -187,6 +187,23 @@ async fn the_report_shows_load_and_runs_and_nothing_private() {
 }
 
 #[test]
+fn usage_page_keys_a_run_by_its_id_and_never_by_its_start() {
+    let html = include_str!("../src/insights.html");
+    let line = html
+        .lines()
+        .find(|l| l.trim_start().starts_with("const idOf ="))
+        .expect("idOf missing from insights.html");
+    assert!(
+        line.contains("r.id ||"),
+        "a run's own ID comes first: {line}"
+    );
+    assert!(
+        !line.contains(".start"),
+        "focus is lost at the start: {line}"
+    );
+}
+
+#[test]
 fn usage_page_names_every_wait_cause() {
     let html = include_str!("../src/insights.html");
     let line = html

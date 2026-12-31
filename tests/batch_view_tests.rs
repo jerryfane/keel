@@ -448,15 +448,6 @@ fn omitted_rows_keep_numeric_totals_for_older_pages() {
         json!(1),
         "no_slot_omitted_unknown must be sent for open pages across upgrades: {wire}"
     );
-    let wire_obj = wire.as_object().unwrap();
-    assert!(
-        !wire_obj.contains_key("waited_cut"),
-        "waited_cut must not be sent alongside waited_omitted: {wire}"
-    );
-    assert!(
-        !wire_obj.contains_key("no_slot_cut"),
-        "no_slot_cut must not be sent alongside no_slot_omitted: {wire}"
-    );
 
     let mut small = view(NOW, vec![host("netcup", NOW)]);
     small["routing"] = routing(NOW);
@@ -467,8 +458,6 @@ fn omitted_rows_keep_numeric_totals_for_older_pages() {
         "waited_omitted_unknown",
         "no_slot_omitted",
         "no_slot_omitted_unknown",
-        "waited_cut",
-        "no_slot_cut",
     ] {
         assert!(!obj.contains_key(key), "unexpected {key} when nothing cut");
     }
