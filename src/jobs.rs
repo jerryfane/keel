@@ -10,9 +10,10 @@
 //! launched, and a `running` job whose waiter died is reported as failed, never re-run.
 
 use crate::config::{KeelConfig, Priority};
+use crate::cpu::CpuRequest;
 use crate::queue::{ensure_subdir, is_valid_lease_id};
 use crate::scheduler::GpuMode;
-use crate::telemetry::{atomic_write, proc_identity, resolve_lock_gid, safe_group_perms};
+use crate::telemetry::{atomic_write, proc_identity_for, resolve_lock_gid, safe_group_perms};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -78,6 +79,8 @@ pub struct JobRecord {
     pub notify_target: Option<String>,
     pub gpu_mode: GpuMode,
     pub ram_gb: f64,
+    #[serde(default, skip_serializing_if = "CpuRequest::is_none")]
+    pub cpu: CpuRequest,
     pub priority: Priority,
     pub max_secs: u64,
     pub timeout_secs: u64,
@@ -211,22 +214,26 @@ pub fn waiter_liveness(rec: &JobRecord, now: i64) -> Liveness {
             Liveness::Dead
         };
     }
-    if unsafe { libc::kill(rec.waiter_pid as i32, 0) } != 0 {
-        return if std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
-            Liveness::Dead
-        } else {
-            Liveness::Alive
-        };
+    if waiter_is_dead(rec.waiter_pid, &rec.waiter_birth) {
+        Liveness::Dead
+    } else {
+        Liveness::Alive
     }
-    match proc_identity(rec.waiter_pid) {
-        Some((_, comm, birth))
-            if comm.contains("<defunct>")
-                || (!rec.waiter_birth.is_empty() && birth != rec.waiter_birth) =>
-        {
-            Liveness::Dead
-        }
-        _ => Liveness::Alive,
+}
+
+/// EPERM only proves the PID exists. A different account may have inherited it after reboot.
+pub(crate) fn waiter_is_dead(pid: u32, expected: &str) -> bool {
+    if pid <= 1 || pid > i32::MAX as u32 {
+        return true;
     }
+    if unsafe { libc::kill(pid as i32, 0) } != 0
+        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    {
+        return true;
+    }
+    proc_identity_for(pid, expected).is_some_and(|(_, comm, birth)| {
+        comm.contains("<defunct>") || (!expected.is_empty() && birth != expected)
+    })
 }
 
 /// Subprocess-free liveness hint for read-only views (`keel queue`, `keel web`).
@@ -304,6 +311,39 @@ pub fn plan_recovery(
     }
 }
 
+/// Block on a lock file shared by every account in the lock group. An account that cannot write
+/// it (or is refused `O_CREAT` in a sticky directory) still locks it through a read-only open.
+pub(crate) fn lock_shared_file(path: &Path, gid: Option<u32>) -> Result<File, String> {
+    let existed = path.exists();
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW)
+        .mode(0o664)
+        .open(path)
+        .or_else(|_| {
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(path)
+        })
+        .map_err(|e| format!("open {}: {e}", path.display()))?;
+    if !existed {
+        safe_group_perms(path, 0o664, gid);
+    }
+    loop {
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            return Ok(file);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            return Err(format!("flock {}: {err}", path.display()));
+        }
+    }
+}
+
 /// On-disk store under `<lock_dir>/jobs/`: one `<lease_id>.json` per job, written atomically.
 /// Records hold full command lines, so each is readable only by the account that queued it.
 pub struct JobStore {
@@ -340,29 +380,7 @@ impl JobStore {
 
     /// Serialize read-modify-write cycles across processes; released when the file closes.
     fn lock(&self) -> Result<File, String> {
-        let path = self.dir.join(".store.lock");
-        let existed = path.exists();
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o664)
-            .open(&path)
-            .or_else(|_| OpenOptions::new().read(true).open(&path))
-            .map_err(|e| format!("open {}: {e}", path.display()))?;
-        if !existed {
-            safe_group_perms(&path, 0o664, self.gid);
-        }
-        loop {
-            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
-                return Ok(file);
-            }
-            let err = std::io::Error::last_os_error();
-            if err.kind() != std::io::ErrorKind::Interrupted {
-                return Err(format!("flock {}: {err}", path.display()));
-            }
-        }
+        lock_shared_file(&self.dir.join(".store.lock"), self.gid)
     }
 
     fn read(path: &Path) -> Option<StoredJob> {
@@ -524,6 +542,8 @@ impl JobStore {
         if !is_valid_lease_id(id) {
             return Err(format!("invalid lease id '{id}'"));
         }
+        // Serialize with the waiter's final queued -> running check.
+        let _guard = self.lock()?;
         atomic_write(&self.cancel_path(id), b"cancel\n", 0o600)
     }
 
@@ -558,6 +578,7 @@ mod tests {
             notify_target: None,
             gpu_mode: GpuMode::Exclusive,
             ram_gb: 0.0,
+            cpu: Default::default(),
             priority: Priority::P2,
             max_secs: 60,
             timeout_secs: 0,
@@ -585,6 +606,23 @@ mod tests {
             detail: None,
             updated_at: 1_000,
         }
+    }
+
+    #[test]
+    fn a_record_mentions_cores_only_when_the_job_reserves_some() {
+        let mut rec = record(JobState::Queued);
+        let plain = serde_json::to_value(&rec).unwrap();
+        assert!(plain.get("cpu").is_none());
+        assert!(serde_json::from_value::<JobRecord>(plain)
+            .unwrap()
+            .cpu
+            .is_none());
+        rec.cpu = CpuRequest::Auto;
+        let json = serde_json::to_string(&rec).unwrap();
+        assert_eq!(
+            serde_json::from_str::<JobRecord>(&json).unwrap().cpu,
+            rec.cpu
+        );
     }
 
     #[test]

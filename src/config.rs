@@ -496,16 +496,39 @@ pub struct NodeConfig {
     pub min_free_ram_gb: Option<f64>,
     pub memory_cooldown_secs: Option<u64>,
     pub memory_log_dir: Option<PathBuf>,
+    /// Upper limit on the cores Keel counts on this host (default: all it detects).
+    pub cpu_cores: Option<u32>,
+    /// Cores kept free of `--cpu` leases: 10% of the host by default, at least two; a core count
+    /// takes precedence.
+    pub min_free_cpu_pct: Option<f64>,
+    pub min_free_cpu_cores: Option<u32>,
     pub gpu_wired_limit_gb: Option<f64>,
     pub resident_baseline_gb: f64,
     pub pause_window_file: Option<String>,
     pub pause_window_ssh_host: Option<String>,
 }
 
+pub(crate) const DEFAULT_FREE_RAM_PCT: u8 = 28;
+const DEFAULT_FREE_CPU_PCT: f64 = 10.0;
+/// Ten percent of a small host is less than one busy desktop app.
+const DEFAULT_FREE_CPU_CORES: u32 = 2;
+
 impl NodeConfig {
     pub(crate) fn memory_floor(&self, total_gb: f64) -> f64 {
-        self.min_free_ram_gb
-            .unwrap_or_else(|| total_gb * (self.min_free_ram_pct.unwrap_or(28.0) / 100.0))
+        self.min_free_ram_gb.unwrap_or_else(|| {
+            total_gb
+                * self
+                    .min_free_ram_pct
+                    .unwrap_or(f64::from(DEFAULT_FREE_RAM_PCT))
+                / 100.0
+        })
+    }
+
+    pub(crate) fn cpu_reserve(&self, cores: u32) -> u32 {
+        let share = |pct: f64| (f64::from(cores) * pct / 100.0).ceil() as u32;
+        self.min_free_cpu_cores
+            .or(self.min_free_cpu_pct.map(share))
+            .unwrap_or_else(|| share(DEFAULT_FREE_CPU_PCT).max(DEFAULT_FREE_CPU_CORES))
     }
 
     pub(crate) fn memory_cooldown(&self) -> u64 {
@@ -631,7 +654,29 @@ pub struct KeelConfig {
 }
 
 fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(PathBuf::from)
+    // On Unix this consults the password database when HOME is unset.
+    std::env::home_dir().filter(|p| p.is_absolute())
+}
+
+fn expand_home(path: &mut PathBuf) -> Result<(), String> {
+    if let Ok(rest) = path.strip_prefix("~") {
+        *path = home_dir()
+            .ok_or("cannot expand '~' without a home directory")?
+            .join(rest);
+    }
+    Ok(())
+}
+
+pub(crate) fn explicit_config_path(path: Option<&Path>) -> Result<Option<PathBuf>, String> {
+    let mut path = path.map(PathBuf::from).or_else(|| {
+        std::env::var_os("KEEL_CONFIG")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    });
+    if let Some(p) = &mut path {
+        expand_home(p)?;
+    }
+    Ok(path)
 }
 
 fn default_state_dir() -> PathBuf {
@@ -643,7 +688,7 @@ fn default_state_dir() -> PathBuf {
     }
     home_dir()
         .map(|h| h.join(".local/share/keel"))
-        .unwrap_or_else(|| PathBuf::from("/tmp/keel"))
+        .unwrap_or_default() // No home: skip discovery here and require an explicit absolute path.
 }
 
 fn default_lock_dir() -> PathBuf {
@@ -679,7 +724,6 @@ pub fn default_nodes() -> Vec<NodeConfig> {
         lock_target: "local".into(),
         kind: NodeKind::Auto,
         role: "Local Machine".into(),
-        ram_safety_margin_gb: 16.0,
         ..NodeConfig::default()
     }]
 }
@@ -717,10 +761,8 @@ impl Default for KeelConfig {
 impl KeelConfig {
     /// Load TOML configuration (explicit `--config`, `KEEL_CONFIG`, XDG/home `keel.toml`, or defaults).
     pub fn load_or_default(path: Option<&Path>) -> Result<Self, String> {
-        let discovered = if path.is_some() {
-            path.map(PathBuf::from)
-        } else if let Some(env_cfg) = std::env::var_os("KEEL_CONFIG").filter(|v| !v.is_empty()) {
-            Some(PathBuf::from(env_cfg))
+        let discovered = if let Some(p) = explicit_config_path(path)? {
+            Some(p)
         } else {
             let mut candidates = Vec::new();
             if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
@@ -735,7 +777,12 @@ impl KeelConfig {
             if let Some(h) = home_dir() {
                 candidates.push(h.join(".config/fleet/fleet.toml"));
             }
-            candidates.into_iter().find(|p| p.is_file())
+            for candidate in &mut candidates {
+                expand_home(candidate)?;
+            }
+            candidates
+                .into_iter()
+                .find(|p| p.is_absolute() && p.is_file())
         };
 
         let mut cfg = if let Some(p) = discovered {
@@ -752,6 +799,24 @@ impl KeelConfig {
 
     /// Normalize defaults, validate target names, and merge shared settings.
     pub fn normalize(&mut self) -> Result<(), String> {
+        for path in [&mut self.state_dir, &mut self.lock_dir]
+            .into_iter()
+            .chain(&mut self.legacy_lock_dir)
+            .chain(&mut self.status_card_path)
+            .chain(
+                self.nodes
+                    .iter_mut()
+                    .filter_map(|n| n.memory_log_dir.as_mut()),
+            )
+        {
+            expand_home(path)?;
+            if !path.is_absolute() {
+                return Err(format!(
+                    "path '{}' must be absolute or start with '~/'",
+                    path.display()
+                ));
+            }
+        }
         if self.nodes.is_empty() {
             self.nodes = default_nodes();
         }
@@ -776,6 +841,14 @@ impl KeelConfig {
             if n.external_gpu_mem_mb.is_none() {
                 n.external_gpu_mem_mb = self.external_gpu_mem_mb;
             }
+            if n.ram_total_gb.is_some_and(|v| !v.is_finite() || v <= 0.0)
+                || n.gpu_wired_limit_gb
+                    .is_some_and(|v| !v.is_finite() || v < 0.0)
+                || !n.resident_baseline_gb.is_finite()
+                || n.resident_baseline_gb < 0.0
+            {
+                return Err(format!("invalid RAM limits on node '{}'", n.name));
+            }
             if n.min_free_ram_pct
                 .is_some_and(|v| !(0.0..=100.0).contains(&v))
                 || n.min_free_ram_gb.is_some_and(|v| !v.is_finite() || v < 0.0)
@@ -785,6 +858,13 @@ impl KeelConfig {
                     n.name
                 ));
             }
+        }
+        if let Some(n) = self.nodes.iter().find(|n| {
+            n.cpu_cores == Some(0)
+                || n.min_free_cpu_pct
+                    .is_some_and(|v| !(0.0..=100.0).contains(&v))
+        }) {
+            return Err(format!("invalid CPU limits on node '{}'", n.name));
         }
         let node_names: Vec<&str> = self.nodes.iter().map(|n| n.name.as_str()).collect();
         self.thermal.validate(&node_names)?;
@@ -836,11 +916,14 @@ impl KeelConfig {
     }
 
     pub fn node_by_lock_target(&self, target: &str) -> Option<&NodeConfig> {
-        self.nodes.iter().find(|n| {
-            n.lock_target == target
-                || n.name == target
-                || n.aliases.iter().any(|a| a.eq_ignore_ascii_case(target))
-        })
+        self.nodes
+            .iter()
+            .find(|n| n.lock_target == target)
+            .or_else(|| {
+                self.nodes.iter().find(|n| {
+                    n.name == target || n.aliases.iter().any(|a| a.eq_ignore_ascii_case(target))
+                })
+            })
     }
 
     pub fn known_lock_targets(&self) -> Vec<String> {
@@ -862,8 +945,9 @@ impl KeelConfig {
         any_of: bool,
     ) -> Result<(Vec<String>, bool), String> {
         // A configured node, alias, or group named `auto`/`any` keeps its explicit meaning.
-        let auto =
-            node.is_some_and(|n| is_auto_node(n) && self.resolve_targets(Some(n), None).is_err());
+        let auto = !any_of
+            && node
+                .is_some_and(|n| is_auto_node(n) && self.resolve_targets(Some(n), None).is_err());
         if !auto && !any_of {
             if kind.is_some() {
                 return Err("--kind only applies to --node auto".into());
@@ -883,6 +967,13 @@ impl KeelConfig {
         let offered = match (auto, gang) {
             (true, Some(_)) => return Err("specify either --node or --gang, not both".into()),
             (true, None) => None,
+            // A detached auto waiter replays canonical targets, not a new group or alias.
+            (false, None) if any_of => Some(
+                node.unwrap_or_default()
+                    .split(',')
+                    .map(str::to_owned)
+                    .collect(),
+            ),
             (false, _) => Some(self.resolve_targets(node, gang)?),
         };
         let mut out: Vec<String> = Vec::new();
@@ -1010,6 +1101,63 @@ impl KeelConfig {
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn config_paths_do_not_depend_on_the_working_directory() {
+        let home = std::env::home_dir().unwrap();
+        let mut cfg: KeelConfig = toml::from_str(
+            "state_dir='~/state'\nlock_dir='~/locks'\nlegacy_lock_dir='~/shared'\nstatus_card_path='~/status'",
+        )
+        .unwrap();
+        cfg.normalize().unwrap();
+        assert_eq!(cfg.state_dir, home.join("state"));
+        assert_eq!(cfg.lock_dir, home.join("locks"));
+        assert_eq!(cfg.effective_lock_dir(), home.join("shared"));
+        assert_eq!(cfg.status_card_path.unwrap(), home.join("status"));
+    }
+
+    #[test]
+    fn relative_lock_roots_are_rejected() {
+        let mut cfg: KeelConfig = toml::from_str("lock_dir='locks'").unwrap();
+        assert!(cfg.normalize().is_err());
+    }
+
+    #[test]
+    fn no_home_never_discovers_config_in_shared_tmp() {
+        if std::env::var_os("HOME").is_some() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .env_clear()
+                .args([
+                    "--exact",
+                    "config::tests::no_home_never_discovers_config_in_shared_tmp",
+                ])
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let mut cfg = KeelConfig::default();
+        if cfg.normalize().is_ok() {
+            assert_eq!(
+                cfg.state_dir,
+                std::env::home_dir().unwrap().join(".local/share/keel")
+            );
+            assert_ne!(cfg.state_dir, Path::new("/tmp/keel"));
+        }
+    }
+
+    #[test]
+    fn invalid_memory_limits_cannot_disable_admission_checks() {
+        for setting in [
+            "ram_total_gb = -1.0",
+            "resident_baseline_gb = nan",
+            "gpu_wired_limit_gb = inf",
+        ] {
+            let mut cfg: KeelConfig =
+                toml::from_str(&format!("[[nodes]]\nname = 'a'\n{setting}")).unwrap();
+            assert!(cfg.normalize().is_err(), "{setting}");
+        }
+    }
 
     #[test]
     fn resolves_callers_canonical_ip_listener_default_and_blocks_loopback_p0_spoof() {

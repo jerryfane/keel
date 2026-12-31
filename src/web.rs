@@ -67,6 +67,8 @@ pub struct WebNode {
     pub gpu_vram_used_gb: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_vram_total_gb: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu: Option<crate::cpu::CpuSnapshot>,
     pub metal_alloc_gb: Option<f64>,
     pub has_resident_service: bool,
     pub external_manual_busy: bool,
@@ -292,6 +294,7 @@ pub fn sanitize_state_for_web(
                 gpu_power_w: n.gpu_power_w,
                 gpu_vram_used_gb: n.gpu_vram_used_gb,
                 gpu_vram_total_gb: n.gpu_vram_total_gb,
+                cpu: n.cpu.clone(),
                 metal_alloc_gb: n.metal_alloc_gb,
                 has_resident_service,
                 external_manual_busy: n.external_manual_busy,
@@ -626,6 +629,7 @@ fn load_web_state(cfg: &KeelConfig) -> WebStateResponse {
                         gpu_vram_total_gb: None,
                         gpu_index: n.gpu_index,
                         host_group: None,
+                        cpu: None,
                         metal_alloc_gb: None,
                         compute_apps: Vec::new(),
                         external_manual_busy: false,

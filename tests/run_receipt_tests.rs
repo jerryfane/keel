@@ -460,14 +460,19 @@ fn surviving_background_process_means_no_claimed_release() {
 #[test]
 fn concurrent_and_duplicate_runs_keep_separate_receipts() {
     let rig = Rig::new();
-    let mut runs: Vec<Child> = (0..8)
-        .map(|i| {
-            let lease = format!("keel-{:016x}", 0xc0 + i / 2);
-            rig.run(&["--lease-id", &lease, "--gpu", "none"], "exit 0")
-        })
-        .collect();
-    for run in &mut runs {
-        assert!(run.wait().unwrap().success());
+    // Two waves of 4 concurrent runs reusing the same 4 lease IDs: upstream now rejects two
+    // simultaneously active reservations with the same lease ID, so sequential reuse across
+    // concurrent waves tests both parallel receipt creation and duplicate lease-ID separation.
+    for _wave in 0..2 {
+        let mut runs: Vec<Child> = (0..4)
+            .map(|i| {
+                let lease = format!("keel-{:016x}", 0xc0 + i);
+                rig.run(&["--lease-id", &lease, "--gpu", "none"], "exit 0")
+            })
+            .collect();
+        for run in &mut runs {
+            assert!(run.wait().unwrap().success());
+        }
     }
     assert_eq!(rig.files().len(), 8);
     for i in 0..4 {

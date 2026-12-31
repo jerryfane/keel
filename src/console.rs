@@ -1511,6 +1511,7 @@ mod tests {
             gpu_power_w: Some(45.27),
             gpu_vram_used_gb: None,
             gpu_vram_total_gb: None,
+            cpu: None,
             metal_alloc_gb: None,
             has_resident_service: false,
             external_manual_busy: false,

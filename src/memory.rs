@@ -1,6 +1,8 @@
 //! Host memory telemetry and a fail-closed admission latch, separate from GPU/dashboard probes.
 use crate::config::{is_safe_ssh_host_token, KeelConfig, NodeConfig, NodeKind};
 use crate::queue::{is_valid_lease_id, read_reservation_entries};
+#[cfg(target_os = "macos")]
+use crate::telemetry::mac_available_bytes;
 use crate::telemetry::{atomic_write, ensure_state_dir};
 use crate::{bytes_to_gb, kib_to_gb};
 use serde::{Deserialize, Serialize};
@@ -125,7 +127,13 @@ impl Guard {
         if let Some(r) = reason {
             self.hold = Some(r);
             self.healthy_since = None;
-        } else if self.hold.is_some() {
+        } else if self.hold.is_some()
+            && self
+                .last_signal_ms
+                .is_none_or(|ms| sample.at.saturating_mul(1000) >= ms)
+        {
+            // A signal can arrive while a probe is in flight. That older sample
+            // cannot count towards recovery, even with zero cooldown.
             let since = *self.healthy_since.get_or_insert(sample.at);
             if sample.at.saturating_sub(since) as u64 >= cooldown {
                 self.hold = None;
@@ -198,6 +206,12 @@ pub(crate) fn host_nodes<'a>(
     cfg.nodes.iter().filter(move |n| same_host(n, node))
 }
 
+pub(crate) fn host_floor(cfg: &KeelConfig, node: &NodeConfig, total: f64) -> f64 {
+    host_nodes(cfg, node)
+        .map(|sibling| sibling.memory_floor(total))
+        .fold(0.0, f64::max)
+}
+
 pub(crate) fn host_sample_path(cfg: &KeelConfig, first: &NodeConfig) -> PathBuf {
     cfg.state_dir
         .join(format!("memory-{}.json", first.lock_target))
@@ -268,10 +282,15 @@ pub(crate) fn budget_sample(cfg: &KeelConfig, node: &NodeConfig) -> Option<(f64,
     Some((total, sample.available_gb.min(total)))
 }
 
+pub(crate) enum Admission<'a> {
+    Reserve(&'a str),
+    AfterYield(&'a [&'a str]),
+}
+
 pub(crate) fn check_admission(
     cfg: &KeelConfig,
     node: &NodeConfig,
-    lease_id: &str,
+    admission: Admission<'_>,
     requested: f64,
     uses_gpu: bool,
     injected: Option<(f64, f64)>,
@@ -284,7 +303,7 @@ pub(crate) fn check_admission(
         baseline = baseline.max(sibling.resident_baseline_gb);
         for entry in read_reservation_entries(cfg.effective_lock_dir(), &sibling.lock_target)? {
             if entry.ram_gb > 0.0
-                && entry.lease_id != lease_id
+                && !matches!(admission, Admission::Reserve(id) if entry.lease_id == id)
                 && !reservations.contains_key(&entry.lease_id)
                 && crate::queue::reservation_alive(&entry)
             {
@@ -292,9 +311,22 @@ pub(crate) fn check_admission(
             }
         }
     }
-    let declared: f64 = reservations.values().map(|e| e.ram_gb).sum();
+    let (mut declared, mut freed) = (0.0, 0.0);
+    // A yield cancels the full reservation, but only measured usage can return
+    // to available memory. Charge each lease once, even across sibling GPUs.
+    let mut pending_for = |e: &crate::telemetry::ActiveLeaseEntry, used: f64| {
+        let used = used.clamp(0.0, e.ram_gb);
+        if matches!(admission, Admission::AfterYield(ids) if ids.contains(&e.lease_id.as_str())) {
+            freed += used;
+            0.0
+        } else {
+            declared += e.ram_gb;
+            e.ram_gb - used
+        }
+    };
     let (total, available, pending) = if let Some((total, available)) = injected {
-        (total, available, declared)
+        let pending: f64 = reservations.values().map(|e| pending_for(e, 0.0)).sum();
+        (total, available, pending)
     } else {
         let (guard, mut sample) = current_guard(cfg, first)?;
         let pending;
@@ -313,7 +345,7 @@ pub(crate) fn check_admission(
                     } else {
                         0.0
                     };
-                    (e.ram_gb - used).max(0.0)
+                    pending_for(e, used)
                 })
                 .sum();
         } else {
@@ -329,7 +361,12 @@ pub(crate) fn check_admission(
                             .child_pid
                             .zip(e.child_birth.as_deref())
                             .filter(|(pid, birth)| {
-                                processes.get(pid).is_some_and(|p| p.start_time == *birth)
+                                processes.get(pid).is_some_and(|p| {
+                                    p.start_time == *birth
+                                        || (cfg!(target_os = "linux")
+                                            && !birth.is_empty()
+                                            && crate::telemetry::proc_birth(*pid) == *birth)
+                                })
                             })
                             .map_or(0.0, |(root, _)| {
                                 processes
@@ -340,7 +377,7 @@ pub(crate) fn check_admission(
                                     .map(credited_gb)
                                     .sum()
                             });
-                        (e.ram_gb - used).max(0.0)
+                        pending_for(e, used)
                     })
                     .sum()
             };
@@ -348,7 +385,7 @@ pub(crate) fn check_admission(
             // process isn't credited against a sample taken before it allocated that memory.
             sample =
                 local_sample(now(), node.effective_kind()).ok_or("live OS memory probe failed")?;
-            let floor = node.memory_floor(sample.total_gb);
+            let floor = host_floor(cfg, node, sample.total_gb);
             if let Some(hold) = guard.trigger(sample, floor) {
                 // The next 5 s sample might miss this observation entirely. Carry it across
                 // processes so even a brief warning requires a full healthy cooldown.
@@ -366,10 +403,9 @@ pub(crate) fn check_admission(
     }
     // The resident baseline is already reflected in live available RAM. Use it only as a
     // separate upper bound, not as another deduction from live RAM.
-    let floor = host_nodes(cfg, node)
-        .map(|sibling| sibling.memory_floor(total))
-        .fold(0.0, f64::max);
-    let after = (available - pending - requested).min(total - baseline - declared - requested);
+    let floor = host_floor(cfg, node, total);
+    let after =
+        (available + freed - pending - requested).min(total - baseline - declared - requested);
     if after < floor {
         return Err(format!(
             "RAM headroom: {after:.1} GB after reservations, need {floor:.1} GB free"
@@ -437,16 +473,33 @@ fn linux_sample(at: i64, mem: &str, vm: &str, psi: &str, page_size: u64) -> Opti
 }
 
 #[cfg(target_os = "macos")]
-fn mac_sample(at: i64) -> Option<Sample> {
-    unsafe extern "C" {
-        fn mach_host_self() -> libc::mach_port_t;
-        static mach_task_self_: libc::mach_port_t;
-        fn mach_port_deallocate(
-            task: libc::mach_port_t,
-            name: libc::mach_port_t,
-        ) -> libc::kern_return_t;
-    }
+unsafe extern "C" {
+    fn mach_host_self() -> libc::mach_port_t;
+    static mach_task_self_: libc::mach_port_t;
+    fn mach_port_deallocate(
+        task: libc::mach_port_t,
+        name: libc::mach_port_t,
+    ) -> libc::kern_return_t;
+}
 
+/// Lend `f` this host's Mach port; every `mach_host_self` call adds a reference to give back.
+#[cfg(target_os = "macos")]
+pub(crate) fn with_mach_host<T>(f: impl FnOnce(libc::mach_port_t) -> T) -> T {
+    let host = unsafe { mach_host_self() };
+    let out = f(host);
+    unsafe { mach_port_deallocate(mach_task_self_, host) };
+    out
+}
+
+/// Free an array the kernel allocated in this task.
+#[cfg(target_os = "macos")]
+pub(crate) fn free_mach_array(data: *mut libc::integer_t, len: libc::mach_msg_type_number_t) {
+    let bytes = len as usize * std::mem::size_of::<libc::integer_t>();
+    unsafe { libc::vm_deallocate(mach_task_self_, data as libc::vm_address_t, bytes) };
+}
+
+#[cfg(target_os = "macos")]
+fn mac_sample(at: i64) -> Option<Sample> {
     fn sysctl<T: Copy + Default>(name: &std::ffi::CStr) -> Option<T> {
         let mut value = T::default();
         let mut size = std::mem::size_of::<T>();
@@ -474,28 +527,29 @@ fn mac_sample(at: i64) -> Option<Sample> {
     }
     let mut vm: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
     let mut count = libc::HOST_VM_INFO64_COUNT;
-    let host = unsafe { mach_host_self() };
-    let result = unsafe {
+    let result = with_mach_host(|host| unsafe {
         libc::host_statistics64(
             host,
             libc::HOST_VM_INFO64,
             (&mut vm as *mut libc::vm_statistics64).cast(),
             &mut count,
         )
-    };
-    unsafe { mach_port_deallocate(mach_task_self_, host) };
+    });
     if result != 0 {
         return None;
     }
-    // Same physical usage definition as the fleet's vm_stat display.
-    let used = (u64::from(vm.internal_page_count.saturating_sub(vm.purgeable_count))
-        + u64::from(vm.wire_count)
-        + u64::from(vm.compressor_page_count))
-        * page_size as u64;
+    // Same definition as the vm_stat display, whose free count also leaves out speculative pages.
+    let available = mac_available_bytes(
+        vm.free_count.saturating_sub(vm.speculative_count).into(),
+        vm.external_page_count.into(),
+        vm.purgeable_count.into(),
+        page_size as u64,
+        total,
+    );
     Some(Sample::new(
         at,
         bytes_to_gb(total),
-        bytes_to_gb(total.saturating_sub(used)),
+        bytes_to_gb(available),
         pressure,
         Some(vm.swapouts.saturating_mul(page_size as u64)),
     ))
@@ -718,7 +772,8 @@ fn credited_gb(p: &Process) -> f64 {
     if result != 0 {
         return 0.0;
     }
-    bytes_to_gb(usage.ri_phys_footprint).min(p.rss_gb)
+    // The footprint includes unified-memory allocations (such as Metal buffers) absent from RSS.
+    bytes_to_gb(usage.ri_phys_footprint)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -877,13 +932,18 @@ fn write_receipt(
 pub(crate) async fn monitor(cfg: &KeelConfig, node: &NodeConfig) -> Result<(), String> {
     ensure_state_dir(&cfg.state_dir, cfg.lock_group.as_deref())?;
     let path = host_sample_path(cfg, node);
-    let _lock = match locked_file(&path.with_extension("lock"), true, 0o644) {
-        Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
-        Err(e) => return Err(e.to_string()),
+    let lock_path = path.with_extension("lock");
+    let interval = Duration::from_secs(SAMPLE_SECS as u64);
+    // Stay on standby until the current sampler exits or the collector cancels this task.
+    let _lock = loop {
+        match locked_file(&lock_path, true, 0o644) {
+            Ok(f) => break f,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => tokio::time::sleep(interval).await,
+            Err(e) => return Err(e.to_string()),
+        }
     };
     let mut guard = load(&path).unwrap_or_default();
-    let mut ticker = tokio::time::interval(Duration::from_secs(SAMPLE_SECS as u64));
+    let mut ticker = tokio::time::interval(interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         ticker.tick().await;
@@ -901,9 +961,7 @@ pub(crate) async fn monitor(cfg: &KeelConfig, node: &NodeConfig) -> Result<(), S
         };
         let receipt = if let Some((s, scoped)) = next {
             guard.scoped_anon_gb = scoped;
-            let floor = host_nodes(cfg, node)
-                .map(|n| n.memory_floor(s.total_gb))
-                .fold(0.0, f64::max);
+            let floor = host_floor(cfg, node, s.total_gb);
             let cooldown = host_nodes(cfg, node)
                 .map(NodeConfig::memory_cooldown)
                 .max()

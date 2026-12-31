@@ -9,13 +9,14 @@
 //! `keel daemon`, ever fills in an end for it. A receipt that cannot be written never stops a run.
 
 use crate::config::{KeelConfig, Priority};
+use crate::cpu::CpuRequest;
 use crate::lease_holders::LeaseHolders;
 use crate::macserve_view::parse_rfc3339_epoch;
 use crate::memory::locked_file;
 use crate::queue::{ensure_subdir, is_valid_lease_id};
 use crate::scheduler::GpuMode;
 use crate::telemetry::{
-    atomic_write_fast, atomic_write_target, atomic_write_unflushed, proc_birth, proc_identity,
+    atomic_write_fast, atomic_write_target, atomic_write_unflushed, proc_birth, proc_identity_for,
 };
 use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
@@ -88,6 +89,8 @@ pub enum WaitCause {
     OutsideWork,
     /// Not enough free memory, or memory not measured.
     Memory,
+    /// Not enough free CPU cores, or CPU load too high.
+    Cpu,
     PauseWindow,
     /// The GPU was too warm.
     Heat,
@@ -111,6 +114,8 @@ impl WaitCause {
             Some(Self::Machine)
         } else if has(&["RAM", "memory"]) {
             Some(Self::Memory)
+        } else if has(&["CPU", "cores"]) {
+            Some(Self::Cpu)
         } else {
             None
         }
@@ -125,10 +130,10 @@ pub(crate) struct WaitLog {
 }
 
 impl WaitLog {
-    pub fn held_by(&mut self, reason: &str) {
+    pub fn held_by(&mut self, cause: Option<WaitCause>) {
         let at = Instant::now();
         self.settle(at);
-        self.now = WaitCause::of(reason).map(|cause| (cause, at));
+        self.now = cause.map(|cause| (cause, at));
     }
 
     fn settle(&mut self, at: Instant) {
@@ -172,6 +177,8 @@ pub struct Request {
     pub auto_place: bool,
     pub gpu_mode: GpuMode,
     pub ram_gb: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu: Option<CpuRequest>,
     pub priority: Priority,
     pub interruptible: bool,
     pub remote: bool,
@@ -188,6 +195,8 @@ pub struct Grant {
     pub targets: Vec<String>,
     pub gpu_mode: GpuMode,
     pub ram_gb: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu: Option<u32>,
     /// The run limit actually granted (a pause window can shorten `--max`); 0 means no limit.
     pub max_secs: u64,
     /// When the command was running and the run limit began to count.
@@ -505,13 +514,14 @@ impl ReceiptWriter {
     }
 
     /// The lease was just acquired. Written before the command starts.
-    pub fn granted(&mut self, targets: &[String], max_secs: u64) {
+    pub fn granted(&mut self, targets: &[String], max_secs: u64, cpu: Option<u32>) {
         self.granted = Some(Instant::now());
         self.receipt.grant = Some(Grant {
             granted_at: stamp(Utc::now()),
             targets: targets.to_vec(),
             gpu_mode: self.receipt.request.gpu_mode,
             ram_gb: self.receipt.request.ram_gb,
+            cpu,
             max_secs,
             started_at: None,
             lease_expires_at: None,
@@ -712,7 +722,7 @@ fn probe(process: &ProcessRef) -> Liveness {
     if !exists() {
         return Liveness::Gone;
     }
-    match proc_identity(process.pid) {
+    match proc_identity_for(process.pid, &process.birth) {
         Some((_, comm, _)) if comm.contains("<defunct>") => Liveness::Gone,
         Some(_) if process.birth.is_empty() => Liveness::Unverifiable,
         Some((_, _, birth)) if birth == process.birth => Liveness::Alive,

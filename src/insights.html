@@ -194,7 +194,7 @@ const words = v => String(v).replace(/[_-]+/g, ' ');
 
 const KINDS = { build: 'Build', simulator_ui_test: 'App test', simulator_script: 'Script test', unit_test: 'Unit test', ios_archive: 'Release build' };
 const RESULTS = { ok: 'finished', failed: 'failed', timeout: 'ran out of time', refused: 'never got its turn', stopped: 'stopped', running: 'running', waiting: 'waiting', unknown: 'end not recorded' };
-const CAUSES = { another_run: 'another run was using it', outside_work: 'other work was on the graphics', memory: 'not enough free memory', pause_window: 'a pause was planned', heat: 'the graphics were too warm', machine: 'the machine could not be reached', ci: 'other CI jobs were running', unknown: 'not recorded' };
+const CAUSES = { another_run: 'another run was using it', outside_work: 'other work was on the graphics', memory: 'not enough free memory', cpu: 'not enough free processor cores', pause_window: 'a pause was planned', heat: 'the graphics were too warm', machine: 'the machine could not be reached', ci: 'other CI jobs were running', unknown: 'not recorded' };
 const title = r => r.source === 'ci' ? [KINDS[r.kind] || words(r.kind), r.part && words(r.part)].filter(Boolean).join(': ') : 'Keel run';
 const idOf = r => [r.source, r.project, r.asked, r.kind, r.part, r.start].join('|');
 

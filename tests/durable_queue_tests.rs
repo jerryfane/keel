@@ -103,6 +103,7 @@ ssh_host = "gpu-1"
                 targets: vec!["gpu-1".into()],
                 auto_place: false,
                 ram_gb: 0.0,
+                cpu: Default::default(),
                 gpu_mode: GpuMode::Exclusive,
                 priority: Priority::P2,
                 max_secs: 120,
@@ -428,6 +429,7 @@ fn unclaimable_record(rig: &Rig, id: &str, keel_bin: &str, submitted_at: i64) ->
         notify_target: Some("worker:a".into()),
         gpu_mode: GpuMode::Exclusive,
         ram_gb: 0.0,
+        cpu: Default::default(),
         priority: Priority::P2,
         max_secs: 60,
         timeout_secs: 0,
@@ -455,6 +457,41 @@ fn unclaimable_record(rig: &Rig, id: &str, keel_bin: &str, submitted_at: i64) ->
         detail: None,
         updated_at: submitted_at,
     }
+}
+
+#[test]
+fn reused_waiter_pid_from_another_account_does_not_block_recovery() {
+    let out = std::process::Command::new("/bin/ps")
+        .args(["-axo", "pid="])
+        .output()
+        .unwrap();
+    let Some(pid) = String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .filter_map(|s| s.parse::<u32>().ok())
+        .find(|&pid| {
+            pid > 1
+                && unsafe { libc::kill(pid as i32, 0) } != 0
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+                && !keel::telemetry::proc_birth(pid).is_empty()
+        })
+    else {
+        return; // Root or a host that hides other accounts' processes.
+    };
+    let rig = Rig::new(true);
+    let id = "keel-00000000000000f1";
+    let now = chrono::Utc::now().timestamp();
+    let mut job = unclaimable_record(&rig, id, "/usr/bin/false", now);
+    job.waiter_pid = pid;
+    job.waiter_birth = "previous boot".into();
+    JobStore::open(&rig.cfg).unwrap().create(&job).unwrap();
+    let waiters = rig.cfg.lock_dir.join("waiters");
+    fs::create_dir_all(&waiters).unwrap();
+    let record = serde_json::json!({"lease_id":id, "targets":job.targets, "owner":job.owner,
+        "gpu_mode":job.gpu_mode, "ram_gb":0.0, "pid":pid, "birth":job.waiter_birth});
+    fs::write(waiters.join(format!("{id}.json")), record.to_string()).unwrap();
+    let tick = daemon_tick(&rig.cfg, now).unwrap();
+    assert_eq!(tick.requeued_jobs, [id]);
+    assert_eq!(tick.dead_waiters, [id]);
 }
 
 #[test]
@@ -512,6 +549,48 @@ fn missing_keel_binary_fails_the_job_with_a_notice_and_old_records_are_pruned() 
     assert!(explain_lease(&rig.cfg, id).unwrap().contains("[failed]"));
     daemon_tick(&rig.cfg, chrono::Utc::now().timestamp() + week + 60).unwrap();
     assert!(explain_lease(&rig.cfg, id).is_err());
+}
+
+#[test]
+fn late_or_unreadable_durable_claim_never_falls_through_to_plain_run() {
+    let rig = Rig::new(false);
+    let id = "keel-00000000000000d1";
+    let now = chrono::Utc::now().timestamp();
+    let mut rec = unclaimable_record(&rig, id, env!("CARGO_BIN_EXE_keel"), now - 60);
+    rec.timeout_secs = 60;
+    rec.expires_at = Some(now);
+    let store = JobStore::open(&rig.cfg).unwrap();
+    store.create(&rec).unwrap();
+    let marker = rig.cfg.state_dir.join("late");
+    let run = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_keel"))
+            .arg("--config")
+            .arg(&rig.cfg_path)
+            .args([
+                "run",
+                "--node",
+                "gpu-1",
+                "--no-preflight",
+                "--lease-id",
+                id,
+                "--",
+                "/usr/bin/touch",
+            ])
+            .arg(&marker)
+            .output()
+            .unwrap()
+    };
+    assert_eq!(run().status.code(), Some(124));
+    assert_eq!(rig.record(id).state, JobState::Expired);
+    fs::write(
+        rig.cfg.lock_dir.join("jobs").join(format!("{id}.json")),
+        "{",
+    )
+    .unwrap();
+    let bad = run();
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("unreadable durable job"));
+    assert!(!marker.exists());
 }
 
 #[test]

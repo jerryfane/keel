@@ -2,17 +2,18 @@ use crate::config::{
     is_safe_ssh_host_token, is_safe_target_token, mask_caller_label, sanitize_notify_token,
     KeelConfig, NodeConfig, NodeKind, Priority,
 };
+use crate::cpu::{self, CpuClaim, CpuRequest};
 use crate::job_key::{self, KeyGuard};
 use crate::jobs::{
-    plan_recovery, waiter_liveness, waiter_looks_gone, JobRecord, JobState, JobStore, JobSummary,
-    Liveness, RecoveryAction, MAX_JOB_ATTEMPTS, RECORD_VERSION,
+    lock_shared_file, plan_recovery, waiter_is_dead, waiter_liveness, waiter_looks_gone, JobRecord,
+    JobState, JobStore, JobSummary, Liveness, RecoveryAction, MAX_JOB_ATTEMPTS, RECORD_VERSION,
 };
 use crate::lease_holders::LeaseHolders;
 use crate::memory;
 pub use crate::notify::NotifyHook;
 use crate::notify::{self, NoticeContext};
 use crate::receipts::{
-    self, EndReason, Ended, Ending, NewReceipt, ReceiptWriter, Release, Request, WaitLog,
+    self, EndReason, Ended, Ending, NewReceipt, ReceiptWriter, Release, Request, WaitCause, WaitLog,
 };
 pub use crate::scheduler::{
     check_pause_window_fit, decide, decide_single_request, effective_priority, verify_ram_budget,
@@ -35,7 +36,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -195,7 +196,7 @@ fn mkdir_idempotent(
 ) -> Result<(), String> {
     match fs::create_dir(path) {
         Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir() => return Ok(()),
         Err(_) => fs::create_dir_all(path).map_err(|e| format!("mkdir {}: {e}", path.display()))?,
     }
     if group_shared {
@@ -226,20 +227,19 @@ pub fn ensure_target_layout(
         target_dir.join("register.lock"),
     );
     for lf in [&active_lock, &register_lock] {
-        if !lf.exists() {
-            if OpenOptions::new()
+        if !lf.exists()
+            && OpenOptions::new()
                 .read(true)
                 .write(true)
-                .create(true)
-                .truncate(false)
+                .create_new(true)
                 .mode(0o664)
                 .open(lf)
                 .is_ok()
-            {
-                safe_group_perms(lf, 0o664, gid);
-            } else if !lf.exists() {
-                return Err(format!("failed creating {}", lf.display()));
-            }
+        {
+            safe_group_perms(lf, 0o664, gid);
+        }
+        if !fs::symlink_metadata(lf).is_ok_and(|m| m.is_file()) {
+            return Err(format!("invalid lock file {}", lf.display()));
         }
     }
     Ok(TargetLayout {
@@ -268,25 +268,42 @@ fn inode_matches(file: &File, path: &Path) -> bool {
     matches!((file.metadata(), fs::symlink_metadata(path)), (Ok(a), Ok(b)) if a.ino() == b.ino() && a.dev() == b.dev())
 }
 
-fn lock_registers(layouts: &[TargetLayout]) -> Result<Vec<File>, String> {
-    let mut files = Vec::with_capacity(layouts.len());
-    for l in layouts {
-        loop {
-            let f = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&l.register_lock)
-                .map_err(|e| format!("open {}: {e}", l.register_lock.display()))?;
-            if !flock_retry(f.as_raw_fd(), libc::LOCK_EX).unwrap_or(false) {
-                return Err(format!("flock {} failed", l.register_lock.display()));
-            }
-            if inode_matches(&f, &l.register_lock) {
-                files.push(f);
-                break;
-            }
+pub(crate) fn lock_registers(layouts: &[TargetLayout]) -> Result<Vec<File>, String> {
+    // Public gang callers need not supply sorted layouts. Never block on
+    // a second open of a lock already held by this gang.
+    let mut locked = Vec::with_capacity(layouts.len());
+    let lock = |l: &TargetLayout| -> Result<(), String> {
+        let f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&l.register_lock)
+            .map_err(|e| format!("open {}: {e}", l.register_lock.display()))?;
+        if locked
+            .iter()
+            .any(|held| inode_matches(held, &l.register_lock))
+        {
+            return Err(format!(
+                "duplicate gang register {}",
+                l.register_lock.display()
+            ));
         }
+        flock_retry(f.as_raw_fd(), libc::LOCK_EX)
+            .map_err(|e| format!("flock {}: {e}", l.register_lock.display()))?;
+        if !inode_matches(&f, &l.register_lock) {
+            return Err(format!("register changed: {}", l.register_lock.display()));
+        }
+        locked.push(f);
+        Ok(())
+    };
+    if layouts.is_sorted_by_key(|l| &l.register_lock) {
+        layouts.iter().try_for_each(lock)?;
+    } else {
+        let mut order: Vec<_> = layouts.iter().collect();
+        order.sort_unstable_by_key(|l| &l.register_lock);
+        order.into_iter().try_for_each(lock)?;
     }
-    Ok(files)
+    Ok(locked)
 }
 
 fn read_seq(f: &mut File) -> u64 {
@@ -331,7 +348,13 @@ pub struct TicketMeta {
     /// Set when the lease may run on any one of the targets it is queued on (`--node auto`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto_place: bool,
+    /// Requested cores; in a host's CPU queue, always a number.
+    #[serde(default, skip_serializing_if = "CpuRequest::is_none")]
+    pub cpu: CpuRequest,
     pub cmd: Vec<String>,
+    /// When the CPU queue granted `cpu` (epoch seconds); unset while the lease waits in it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_since: Option<i64>,
 }
 
 pub struct HeldTicket {
@@ -340,13 +363,26 @@ pub struct HeldTicket {
     pub meta: TicketMeta,
 }
 
+impl HeldTicket {
+    /// Replace the ticket's content in place: the flock belongs to this very file. One write that
+    /// never shortens it, so a failure cannot leave a live ticket empty.
+    pub(crate) fn rewrite(&self, meta: &TicketMeta) -> Result<(), String> {
+        let mut body = serde_json::to_vec(meta).map_err(|e| format!("json ticket: {e}"))?;
+        let len = self.file.metadata().map_err(|e| format!("ticket: {e}"))?;
+        body.resize(body.len().max(len.len() as usize), b' ');
+        self.file
+            .write_all_at(&body, 0)
+            .map_err(|e| format!("write ticket: {e}"))
+    }
+}
+
 impl Drop for HeldTicket {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
     }
 }
 
-fn is_valid_ticket_filename(name: &str) -> bool {
+pub(crate) fn is_valid_ticket_filename(name: &str) -> bool {
     let Some(stem) = name.strip_suffix(".json").filter(|s| !s.starts_with('.')) else {
         return false;
     };
@@ -360,12 +396,14 @@ fn is_valid_ticket_filename(name: &str) -> bool {
         && p[3].bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+#[derive(Clone, Copy)]
 pub struct TicketSpec<'a> {
     pub owner: &'a str,
     pub priority: Priority,
     pub ram_gb: f64,
     pub gpu_mode: GpuMode,
     pub interruptible: bool,
+    pub cpu: CpuRequest,
     pub lease_id: &'a str,
     pub cmd: &'a [String],
     pub lock_group: Option<&'a str>,
@@ -383,7 +421,7 @@ pub fn create_gang_tickets(
 /// As `create_gang_tickets`, optionally re-entering the queue at the `(seq, created_at)` position
 /// a restarted durable job held before its waiter died. A position from the future is ignored.
 /// `auto_place` tickets queue one lease on several targets that it needs only one of.
-fn create_gang_tickets_at(
+pub(crate) fn create_gang_tickets_at(
     layouts: &[TargetLayout],
     spec: &TicketSpec<'_>,
     restore: Option<(u64, f64)>,
@@ -436,7 +474,9 @@ fn create_gang_tickets_at(
             created_at,
             lease_id: Some(spec.lease_id.into()),
             auto_place,
+            cpu: spec.cpu,
             cmd: spec.cmd.iter().take(16).cloned().collect(),
+            cpu_since: None,
         };
 
         let mut tf = OpenOptions::new()
@@ -519,13 +559,15 @@ fn probe_and_reap_ticket(path: &Path, reap: bool) -> Option<(TicketMeta, u32)> {
             created_at: 0.0,
             lease_id: None,
             auto_place: false,
+            cpu: CpuRequest::default(),
             cmd: vec![],
+            cpu_since: None,
         }
     });
     Some((meta, file_uid))
 }
 
-fn list_raw_live_tickets(tickets_dir: &Path) -> Result<Vec<(TicketMeta, u32)>, String> {
+pub(crate) fn list_raw_live_tickets(tickets_dir: &Path) -> Result<Vec<(TicketMeta, u32)>, String> {
     let mut live = Vec::new();
     for entry in fs::read_dir(tickets_dir)
         .map_err(|e| format!("read tickets {}: {e}", tickets_dir.display()))?
@@ -712,6 +754,9 @@ fn register_active_lease_atomic(
     gpu_mode: GpuMode,
     live_total_and_avail: Option<(f64, f64)>,
 ) -> Result<RamReservationGuard, String> {
+    if !ram_gb.is_finite() || ram_gb < 0.0 {
+        return Err("invalid RAM reservation".into());
+    }
     let lock_root = cfg.effective_lock_dir();
     let host_lock = if ram_gb > 0.0 {
         let node = cfg
@@ -731,7 +776,7 @@ fn register_active_lease_atomic(
         memory::check_admission(
             cfg,
             node,
-            lease_id,
+            memory::Admission::Reserve(lease_id),
             ram_gb,
             gpu_mode != GpuMode::None,
             live_total_and_avail,
@@ -745,7 +790,10 @@ fn register_active_lease_atomic(
     let _regs = lock_registers(std::slice::from_ref(&layout))?;
     let res_path = layout.state_dir.join("ram-reservations.json");
     let mut entries = read_reservation_entries(lock_root, target)?;
-    entries.retain(|e| e.lease_id != lease_id && reservation_alive(e));
+    entries.retain(reservation_alive);
+    if entries.iter().any(|e| e.lease_id == lease_id) {
+        return Err(format!("lease {lease_id} already active on {target}"));
+    }
 
     let uses_gpu = gpu_mode != GpuMode::None;
 
@@ -814,7 +862,7 @@ fn record_lease_child_pid(
         let mut changed = false;
         for entry in entries.iter_mut().filter(|e| e.lease_id == lease_id) {
             entry.child_pid = Some(child_pid);
-            entry.child_birth = (!child_birth.is_empty()).then(|| child_birth.clone());
+            entry.child_birth = Some(child_birth.clone());
             changed = true;
         }
         if changed {
@@ -866,9 +914,16 @@ pub struct RemoteScopeRecord {
 
 impl RemoteScopeRecord {
     pub fn needs_fence_or_reap(&self) -> bool {
-        self.orphaned
-            || self.local_birth.is_empty()
-            || proc_birth(self.local_pid) != self.local_birth
+        self.orphaned || !is_lease_pid_alive(self.local_pid, &self.local_birth)
+    }
+
+    fn expired(&self, now: i64) -> bool {
+        now >= self.max_until
+    }
+
+    fn matches_id(&self, id: &str) -> bool {
+        self.lease_id == id
+            && (self.unit == format!("keel-{id}.scope") || self.unit == format!("fleet-{id}.scope"))
     }
 }
 
@@ -963,16 +1018,21 @@ pub fn unverified_remote_scope_for_target(
             Err(err) if is_remote => return Err(format!("{target} fenced: malformed remote-scope record {fname_str} ({err}); failing closed")),
             Err(_) => continue,
         };
-        if !is_valid_lease_id(&rec.lease_id) || rec.lease_id != expected_stem {
+        if !rec.matches_id(expected_stem) {
             if is_remote {
                 return Err(format!("{target} fenced: mismatched lease_id in remote-scope record {fname_str}; failing closed"));
             }
             continue;
         }
-        if rec.targets.iter().any(|t| t == target)
-            && (rec.needs_fence_or_reap() || now_ts > rec.max_until)
-        {
-            return Ok(Some(rec));
+        if rec.targets.iter().any(|t| t == target) {
+            if rec.expired(now_ts) || rec.needs_fence_or_reap() {
+                return Ok(Some(rec));
+            }
+            if rec.local_birth.is_empty() {
+                return Err(format!(
+                    "{target} fenced: missing remote scope owner identity"
+                ));
+            }
         }
     }
     Ok(None)
@@ -1107,13 +1167,21 @@ pub fn stop_and_verify_remote_scope(
         &check_args,
         Duration::from_secs(REMOTE_CMD_TIMEOUT_SECS),
     )?;
-    let code = out.status.code().unwrap_or(255);
+    verified_scope_state(
+        host,
+        unit,
+        out.status.code().unwrap_or(255),
+        &String::from_utf8_lossy(&out.stdout),
+    )
+}
+
+fn verified_scope_state(host: &str, unit: &str, code: i32, state: &str) -> Result<bool, String> {
     if code == 255 {
         return Err(format!(
             "ssh transport failed verifying {unit} on {host} (failing closed)"
         ));
     }
-    match String::from_utf8_lossy(&out.stdout).trim() {
+    match state.trim() {
         "inactive" | "failed" | "unknown" => Ok(true),
         "active" | "activating" | "deactivating" | "reloading" => Ok(false),
         other => Err(format!(
@@ -1143,6 +1211,7 @@ fn probe_pause_window_live(
     cfg: &KeelConfig,
     ssh_host: Option<&str>,
     window_file: &str,
+    timeout: Duration,
 ) -> Result<PauseWindowState, String> {
     if let Some(host) = ssh_host {
         validate_remote_host(cfg, host)?;
@@ -1156,11 +1225,7 @@ fn probe_pause_window_live(
             .copied()
             .chain(["--", host, cmd.as_str()])
             .collect();
-        let out = run_cmd_with_timeout(
-            "/usr/bin/ssh",
-            &args,
-            Duration::from_secs(REMOTE_CMD_TIMEOUT_SECS),
-        )?;
+        let out = run_cmd_with_timeout("/usr/bin/ssh", &args, timeout)?;
         if !out.status.success() {
             return Err(format!("pause-window probe unreachable on {host}"));
         }
@@ -1187,8 +1252,8 @@ pub fn evaluate_remote_nvidia_preflight(
 ) -> Result<(), String> {
     let (gpu_s, apps_s) = stdout
         .split_once("@@APPS@@")
-        .map(|(g, a)| (g.trim(), a.trim()))
-        .unwrap_or(("", stdout.trim()));
+        .filter(|(gpu, _)| crate::telemetry::complete_gpu_probe(gpu))
+        .ok_or("incomplete remote GPU preflight")?;
     let gpu = parse_nvidia_gpu_csv_full(gpu_s);
     let empty_cgroups = HashMap::new();
     let apps = parse_nvidia_apps_csv(
@@ -1312,10 +1377,9 @@ fn build_target_node_state(
             .find(|n| n.name == nc.name || n.lock_target == target)
         {
             Some(node) => {
-                let tot = nc
+                let tot = node
                     .ram_total_gb
-                    .filter(|v| v.is_finite() && *v > 0.0)
-                    .or(node.ram_total_gb);
+                    .map(|total| total.min(nc.ram_total_gb.unwrap_or(total)));
                 let avail = match (node.ram_available_gb, tot) {
                     (Some(a), Some(t)) => Some(a.min(t)),
                     (a, _) => a,
@@ -1381,16 +1445,16 @@ fn build_target_node_state(
                 let s = st
                     .pause_windows
                     .get(wf)
-                    .or_else(|| st.pause_windows.values().next())
                     .map(String::as_str)
                     .unwrap_or("closed");
-                PauseWindowState::from_raw(s, None)
+                PauseWindowState::from_raw(s, st.pause_window_until.get(wf).copied())
             } else {
                 let host = nc
                     .pause_window_ssh_host
                     .as_deref()
                     .or(nc.via_ssh_host.as_deref());
-                probe_pause_window_live(cfg, host, wf).unwrap_or(PauseWindowState::Unknown)
+                probe_pause_window_live(cfg, host, wf, Duration::from_secs(REMOTE_CMD_TIMEOUT_SECS))
+                    .unwrap_or(PauseWindowState::Unknown)
             };
             if let PauseWindowState::Open { until_epoch } = win {
                 pause_until = until_epoch.map(|u| u as i64);
@@ -1410,8 +1474,10 @@ fn build_target_node_state(
             reachable,
             ram_total_gb: ram_total,
             ram_available_gb: ram_avail,
-            ram_safety_margin_gb: ram_total.map_or(0.0, |total| nc.memory_floor(total)),
-            resident_baseline_gb: nc.resident_baseline_gb,
+            ram_safety_margin_gb: ram_total.map_or(0.0, |total| memory::host_floor(cfg, nc, total)),
+            resident_baseline_gb: memory::host_nodes(cfg, nc)
+                .map(|n| n.resident_baseline_gb)
+                .fold(0.0, f64::max),
             gpu_wired_limit_gb: nc.gpu_wired_limit_gb,
             external_manual_busy: ext_busy,
             external_manual_reason: ext_reason,
@@ -1453,7 +1519,10 @@ pub fn preflight_check(
     let thermal_state = fresh_state.or(recent_thermal.as_ref());
     let (live_leases, _) = read_lock_holders(lock_root, targets, &cfg.private_caller_patterns);
     let now = Utc::now().timestamp().max(0) as u64;
-    let remote_fences = collect_remote_fences(cfg, targets, now);
+    // Fences are absolute; never probe a fenced machine to explain a wait.
+    if let Some(AcquireOutcome::Wait { reason, .. }) = fence_check(cfg, targets) {
+        return Err(reason);
+    }
 
     let mut nodes = Vec::with_capacity(targets.len());
     let mut active_leases = Vec::new();
@@ -1462,7 +1531,14 @@ pub fn preflight_check(
             .node_by_lock_target(target)
             .ok_or_else(|| format!("unknown target '{target}'"))?;
         if ram_gb > 0.0 && state_override.is_none() {
-            memory::check_admission(cfg, nc, "", ram_gb, gpu_mode != GpuMode::None, None)?;
+            memory::check_admission(
+                cfg,
+                nc,
+                memory::Admission::Reserve(""),
+                ram_gb,
+                gpu_mode != GpuMode::None,
+                None,
+            )?;
         }
         for e in read_live_lease_entries(lock_root, target) {
             active_leases.push(ActiveLease {
@@ -1515,7 +1591,7 @@ pub fn preflight_check(
             no_preflight: false,
             notify_target: None,
         }],
-        remote_fences,
+        remote_fences: Vec::new(),
         legacy_fifo_mode: false,
     };
     match decide_single_request(&snap, "preflight", now) {
@@ -1535,6 +1611,7 @@ pub struct RunOptions {
     /// Run on whichever one of `targets` can take the lease first (`--node auto`).
     pub auto_place: bool,
     pub ram_gb: f64,
+    pub cpu: CpuRequest,
     pub gpu_mode: GpuMode,
     pub priority: Priority,
     pub max_secs: u64,
@@ -1568,6 +1645,7 @@ struct PreparedRun {
     remote_unit: Option<String>,
     pause_watchers: Vec<(Option<String>, String)>,
     ram_gb: f64,
+    cpu: CpuRequest,
     gpu_mode: GpuMode,
     priority: Priority,
     max_secs: u64,
@@ -1576,6 +1654,7 @@ struct PreparedRun {
     interruptible: bool,
     no_preflight: bool,
     cmd: Vec<String>,
+    queued_at: Instant,
     durable: Option<DurableJob>,
 }
 
@@ -1587,6 +1666,7 @@ struct DurableJob {
     restore: Option<(u64, f64)>,
     /// The job's original `--timeout`; a restarted waiter only gets what is left of it.
     queue_timeout_secs: u64,
+    expires_at: Option<i64>,
 }
 
 impl PreparedRun {
@@ -1634,6 +1714,7 @@ impl PreparedRun {
                 auto_place: self.auto_place,
                 gpu_mode: self.gpu_mode,
                 ram_gb: self.ram_gb,
+                cpu: (!self.cpu.is_none()).then_some(self.cpu),
                 priority: self.priority,
                 interruptible: self.interruptible,
                 remote: self.remote,
@@ -1650,6 +1731,78 @@ impl PreparedRun {
             .is_some_and(|job| job.store.cancel_requested(&job.id))
     }
 
+    fn queue_exit(&self) -> Option<i32> {
+        if STOP_REQUESTED.load(Ordering::SeqCst) || self.release_requested() {
+            return Some(EXIT_SIGNAL);
+        }
+        let expired = self.timeout_secs > 0
+            && self.queued_at.elapsed().as_secs() >= self.timeout_secs
+            || self
+                .durable
+                .as_ref()
+                .and_then(|job| job.expires_at)
+                .is_some_and(|t| Utc::now().timestamp() >= t);
+        expired.then_some(EXIT_TIMEOUT)
+    }
+
+    fn sleep_queued(&self, delay: Duration) {
+        let delay = if self.timeout_secs == 0 {
+            delay
+        } else {
+            delay.min(
+                Duration::from_secs(self.timeout_secs).saturating_sub(self.queued_at.elapsed()),
+            )
+        };
+        std::thread::sleep(delay);
+    }
+
+    fn ticket_spec<'a>(&'a self, cfg: &'a KeelConfig) -> TicketSpec<'a> {
+        TicketSpec {
+            owner: &self.safe_owner,
+            priority: self.priority,
+            ram_gb: self.ram_gb,
+            gpu_mode: self.gpu_mode,
+            interruptible: self.interruptible,
+            cpu: self.cpu,
+            lease_id: &self.lease_id,
+            cmd: &self.cmd,
+            lock_group: cfg.lock_group.as_deref(),
+            private_patterns: &cfg.private_caller_patterns,
+        }
+    }
+
+    /// Remember where a durable job lines up, for the waiter that may have to replace this one.
+    fn save_position(&self, (seq, at): (u64, f64)) {
+        let Some(job) = self.durable.as_ref().filter(|job| job.restore.is_none()) else {
+            return;
+        };
+        if let Err(e) = job.store.update(&job.id, |rec| {
+            rec.ticket_seq = Some(seq);
+            rec.ticket_created_at = Some(at);
+            Ok(())
+        }) {
+            eprintln!("[keel] {}: warning: queue position not saved ({e})", job.id);
+        }
+    }
+
+    /// `(seq, created_at)` for this lease in every CPU queue: that of its GPU ticket if it has one.
+    fn cpu_position(&self, tickets: &[HeldTicket]) -> (u64, f64) {
+        if let Some(t) = tickets.first() {
+            return (t.meta.seq, t.meta.created_at);
+        }
+        if let Some(position) = self.durable.as_ref().and_then(|job| job.restore) {
+            return position;
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let position = (now.as_nanos() as u64, now.as_secs_f64());
+        if !self.cpu.is_none() {
+            self.save_position(position);
+        }
+        position
+    }
+
     /// Record the final outcome of a durable job (no-op for a plain `keel run`).
     fn close_job(&self, state: JobState, exit_code: Option<i32>, detail: &str) {
         if let Some(job) = &self.durable {
@@ -1663,14 +1816,32 @@ impl PreparedRun {
 struct AcquiredLease {
     active_files: Vec<File>,
     _ram_guards: Vec<RamReservationGuard>,
+    cpu: CpuClaim,
     effective_max_secs: u64,
     pause_until_cap: Option<i64>,
 }
 
 enum AcquireOutcome {
     Ready(AcquiredLease),
-    Wait { reason: String, backoff: Duration },
+    Wait {
+        reason: String,
+        cause: Option<WaitCause>,
+        backoff: Duration,
+    },
     Fatal(String),
+}
+
+impl From<cpu::Denied> for AcquireOutcome {
+    fn from(denied: cpu::Denied) -> Self {
+        match denied {
+            cpu::Denied::Wait(reason) => AcquireOutcome::Wait {
+                reason,
+                cause: Some(WaitCause::Cpu),
+                backoff: Duration::from_secs(1),
+            },
+            cpu::Denied::Never(reason) => AcquireOutcome::Fatal(reason),
+        }
+    }
 }
 
 enum AcquireExit {
@@ -1725,6 +1896,7 @@ fn prepare_run(cfg: &KeelConfig, opts: &RunOptions) -> Result<PreparedRun, Strin
         remote_unit,
         pause_watchers: Vec::new(),
         ram_gb: opts.ram_gb,
+        cpu: opts.cpu,
         gpu_mode: opts.gpu_mode,
         priority: opts.priority,
         max_secs: opts.max_secs,
@@ -1733,6 +1905,7 @@ fn prepare_run(cfg: &KeelConfig, opts: &RunOptions) -> Result<PreparedRun, Strin
         interruptible: opts.interruptible,
         no_preflight: opts.no_preflight,
         cmd: opts.cmd.clone(),
+        queued_at: Instant::now(),
         durable: None,
     };
     if prep.auto_place {
@@ -1811,7 +1984,10 @@ fn build_run_snapshot(
                 })
             {
                 let lid = hm.lease_id.clone().unwrap_or_else(|| hm.ticket.clone());
-                if let Some(ex) = active_leases.iter_mut().find(|a| a.lease_id == lid) {
+                if let Some(ex) = active_leases
+                    .iter_mut()
+                    .find(|a| a.lease_id == lid && a.targets.contains(target))
+                {
                     ex.ticket = Some(hm.ticket);
                     ex.priority = hm.priority.unwrap_or(Priority::P1);
                     ex.interruptible = hm.interruptible;
@@ -1961,25 +2137,52 @@ fn acquire_kernel_flocks(
     Ok(Some(files))
 }
 
-fn send_yield_signals(layouts: &[TargetLayout], signals: &[(String, Option<String>)]) {
+fn send_yield_signals(
+    cfg: &KeelConfig,
+    prep: &PreparedRun,
+    layouts: &[TargetLayout],
+    snapshot: &ClusterSnapshot,
+    signals: &[(String, Option<String>)],
+) {
+    // The scheduler sees only the requested GPUs. Check the same host-wide budget
+    // used at admission, including pending reservations on sibling GPUs.
+    if prep.ram_gb > 0.0 && !signals.is_empty() {
+        let holders: Vec<_> = snapshot
+            .active_leases
+            .iter()
+            .filter(|a| {
+                a.ticket.is_some()
+                    && signals
+                        .iter()
+                        .any(|(t, ticket)| a.ticket == *ticket && a.targets.contains(t))
+            })
+            .map(|a| a.lease_id.as_str())
+            .collect();
+        if !prep.targets.iter().all(|t| {
+            cfg.node_by_lock_target(t).is_some_and(|node| {
+                memory::check_admission(
+                    cfg,
+                    node,
+                    memory::Admission::AfterYield(&holders),
+                    prep.ram_gb,
+                    true,
+                    None,
+                )
+                .is_ok()
+            })
+        }) {
+            return;
+        }
+    }
     for (target, ticket) in signals {
-        if let (Some(t_name), Some(layout)) = (ticket, layouts.iter().find(|l| l.target == *target))
-        {
-            let _ = write_yield_signal(&layout.state_dir, t_name);
+        if let (Some(name), Some(layout)) = (ticket, layouts.iter().find(|l| l.target == *target)) {
+            let _ = write_yield_signal(&layout.state_dir, name);
         }
     }
 }
 
-/// Cheap pre-probe contention check (zero `ps`/`ioreg`/`vm_stat`/`ssh` subprocess forks) so queued
-/// waiters do not burn CPU polling hardware while blocked behind another job or a remote fence.
-fn cheap_contention_check(
-    cfg: &KeelConfig,
-    prep: &PreparedRun,
-    layouts: &[TargetLayout],
-    tickets: &[HeldTicket],
-) -> Option<AcquireOutcome> {
-    let lock_root = cfg.effective_lock_dir();
-    for target in &prep.targets {
+fn fence_check(cfg: &KeelConfig, targets: &[String]) -> Option<AcquireOutcome> {
+    for target in targets {
         match unverified_remote_scope_for_target(cfg, target) {
             Ok(Some(rec)) => {
                 return Some(AcquireOutcome::Wait {
@@ -1987,18 +2190,34 @@ fn cheap_contention_check(
                         "{target} fenced by unverified remote scope {} on {} (lease {})",
                         rec.unit, rec.host, rec.lease_id
                     ),
+                    cause: Some(WaitCause::Machine),
                     backoff: Duration::from_secs(1),
                 });
             }
             Err(detail) => {
                 return Some(AcquireOutcome::Wait {
                     reason: format!("{target} fenced by {detail}"),
+                    cause: Some(WaitCause::Machine),
                     backoff: Duration::from_secs(1),
                 });
             }
             Ok(None) => {}
         }
     }
+    None
+}
+
+/// Check contention before running hardware probes.
+fn cheap_contention_check(
+    cfg: &KeelConfig,
+    prep: &PreparedRun,
+    layouts: &[TargetLayout],
+    tickets: &[HeldTicket],
+) -> Option<AcquireOutcome> {
+    if let Some(wait) = fence_check(cfg, &prep.targets) {
+        return Some(wait);
+    }
+    let lock_root = cfg.effective_lock_dir();
     if prep.gpu_mode == GpuMode::None {
         return None;
     }
@@ -2016,17 +2235,23 @@ fn cheap_contention_check(
                 unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_UN) };
             } else {
                 // An auto-placed lease never preempts: it would stop work on every busy candidate.
-                if matches!(prep.priority, Priority::P0 | Priority::P1) && !prep.auto_place {
+                if !global_legacy
+                    && !prep.non_preempting
+                    && matches!(prep.priority, Priority::P0 | Priority::P1)
+                {
                     if let Ok(raw) = fs::read_to_string(layout.state_dir.join("holder.json")) {
                         if let Ok(hm) = serde_json::from_str::<TicketMeta>(&raw) {
                             if hm.priority == Some(Priority::P2) && hm.interruptible {
-                                let _ = write_yield_signal(&layout.state_dir, &hm.ticket);
+                                // Only the scheduler can check whether yielding would free
+                                // enough memory on every target before signalling the holder.
+                                return None;
                             }
                         }
                     }
                 }
                 return Some(AcquireOutcome::Wait {
                     reason: format!("{} GPU lock is busy", layout.target),
+                    cause: Some(WaitCause::AnotherRun),
                     backoff: Duration::from_millis(200),
                 });
             }
@@ -2043,18 +2268,33 @@ fn cheap_contention_check(
                     && ahead.gpu_mode == GpuMode::Shared
                     && ahead.priority.is_some();
                 if !can_share {
-                    if matches!(prep.priority, Priority::P0 | Priority::P1)
-                        && !prep.auto_place
-                        && ahead.priority == Some(Priority::P2)
-                        && ahead.interruptible
-                    {
-                        let _ = write_yield_signal(&layout.state_dir, &ahead.ticket);
-                    }
+                    // A queued ticket is not a running holder. A yield written
+                    // here would kill an aged P2 as soon as it finally starts.
                     return Some(AcquireOutcome::Wait {
                         reason: format!("{} queued behind {}", layout.target, ahead.owner),
+                        cause: Some(WaitCause::AnotherRun),
                         backoff: Duration::from_millis(200),
                     });
                 }
+            }
+        }
+    }
+    None
+}
+
+fn memory_hold(cfg: &KeelConfig, prep: &PreparedRun) -> Option<AcquireOutcome> {
+    if prep.ram_gb > 0.0 {
+        for node in prep
+            .targets
+            .iter()
+            .filter_map(|target| cfg.node_by_lock_target(target))
+        {
+            if let Err(reason) = memory::check_hold(cfg, node) {
+                return Some(AcquireOutcome::Wait {
+                    reason,
+                    cause: Some(WaitCause::Memory),
+                    backoff: Duration::from_secs(2),
+                });
             }
         }
     }
@@ -2067,21 +2307,9 @@ fn try_acquire_once(
     layouts: &[TargetLayout],
     tickets: &[HeldTicket],
 ) -> AcquireOutcome {
-    if prep.ram_gb > 0.0 {
-        for node in prep
-            .targets
-            .iter()
-            .filter_map(|target| cfg.node_by_lock_target(target))
-        {
-            if let Err(reason) = memory::check_hold(cfg, node) {
-                return AcquireOutcome::Wait {
-                    reason,
-                    backoff: Duration::from_secs(2),
-                };
-            }
-        }
-    }
-    if let Some(early_wait) = cheap_contention_check(cfg, prep, layouts, tickets) {
+    if let Some(early_wait) =
+        memory_hold(cfg, prep).or_else(|| cheap_contention_check(cfg, prep, layouts, tickets))
+    {
         return early_wait;
     }
 
@@ -2091,13 +2319,18 @@ fn try_acquire_once(
         Ok(pair) => pair,
         Err(e) => return AcquireOutcome::Fatal(e),
     };
-    let mut effective_max_secs = match decide_single_request(&snapshot, &prep.lease_id, now) {
+    let actions = crate::scheduler::decide_with_hosts(&snapshot, now, &|a, b| {
+        cfg.node_by_lock_target(&a.target)
+            .zip(cfg.node_by_lock_target(&b.target))
+            .is_some_and(|(a, b)| memory::same_host(a, b))
+    });
+    let mut effective_max_secs = match crate::scheduler::decision_for(actions, &prep.lease_id) {
         SingleDecision::Grant {
             effective_max_secs,
             yield_signals,
         } => {
             if !prep.non_preempting {
-                send_yield_signals(layouts, &yield_signals);
+                send_yield_signals(cfg, prep, layouts, &snapshot, &yield_signals);
             }
             effective_max_secs
         }
@@ -2107,10 +2340,13 @@ fn try_acquire_once(
             yield_signals,
         } => {
             if !prep.non_preempting {
-                send_yield_signals(layouts, &yield_signals);
+                send_yield_signals(cfg, prep, layouts, &snapshot, &yield_signals);
             }
+            let reason = reason.to_string();
+            let cause = WaitCause::of(&reason);
             return AcquireOutcome::Wait {
-                reason: reason.to_string(),
+                reason,
+                cause,
                 backoff: Duration::from_millis(backoff_ms),
             };
         }
@@ -2122,21 +2358,12 @@ fn try_acquire_once(
         Ok(None) => {
             return AcquireOutcome::Wait {
                 reason: "GPU lock busy".into(),
+                cause: Some(WaitCause::AnotherRun),
                 backoff: Duration::from_millis(150),
             }
         }
         Err(e) => return AcquireOutcome::Fatal(e),
     };
-
-    // A previous guest bridge can die between the first fence check and the flock.
-    for target in &prep.targets {
-        if let Err(reason) = guest::check_fence(cfg, target) {
-            return AcquireOutcome::Wait {
-                reason,
-                backoff: Duration::from_secs(1),
-            };
-        }
-    }
 
     // Eliminate TOCTOU / stale state.json windows on local Linux NVIDIA exclusive leases:
     // re-probe each locked GPU live before registering the lease or spawning the child.
@@ -2151,6 +2378,7 @@ fn try_acquire_once(
                 if !live.reachable {
                     return AcquireOutcome::Wait {
                         reason: format!("{target} is unreachable"),
+                        cause: Some(WaitCause::Machine),
                         backoff: Duration::from_secs(1),
                     };
                 }
@@ -2159,6 +2387,7 @@ fn try_acquire_once(
                         reason: live
                             .external_manual_reason
                             .unwrap_or_else(|| format!("external/manual GPU activity on {target}")),
+                        cause: Some(WaitCause::OutsideWork),
                         backoff: Duration::from_secs(1),
                     };
                 }
@@ -2185,6 +2414,7 @@ fn try_acquire_once(
             Err(reason) => {
                 return AcquireOutcome::Wait {
                     reason,
+                    cause: Some(WaitCause::Memory),
                     backoff: Duration::from_secs(1),
                 }
             }
@@ -2192,14 +2422,20 @@ fn try_acquire_once(
     }
 
     if !prep.pause_watchers.is_empty() {
-        let recheck_now = Utc::now().timestamp().max(0) as u64;
         for (host, wf) in &prep.pause_watchers {
-            let res = probe_pause_window_live(cfg, host.as_deref(), wf).and_then(|w| {
+            let res = probe_pause_window_live(
+                cfg,
+                host.as_deref(),
+                wf,
+                Duration::from_secs(REMOTE_CMD_TIMEOUT_SECS),
+            )
+            .and_then(|w| {
                 let until = match w {
                     PauseWindowState::Open { until_epoch } => until_epoch.map(|u| u as i64),
                     _ => None,
                 };
-                check_pause_window_fit(&w, recheck_now, effective_max_secs).map(|cap| (until, cap))
+                check_pause_window_fit(&w, Utc::now().timestamp().max(0) as u64, effective_max_secs)
+                    .map(|cap| (until, cap))
             });
             match res {
                 Ok((until, cap)) => {
@@ -2211,8 +2447,34 @@ fn try_acquire_once(
                 Err(reason) => {
                     return AcquireOutcome::Wait {
                         reason,
+                        cause: Some(WaitCause::PauseWindow),
                         backoff: Duration::from_secs(2),
                     }
+                }
+            }
+        }
+    }
+
+    // A previous owner may have crashed between the snapshot and our
+    // flock. Slow gang probes can also outlive a sample or a pause window.
+    if let Some(wait) = fence_check(cfg, &prep.targets).or_else(|| memory_hold(cfg, prep)) {
+        return wait;
+    }
+    if let Some(until) = pause_until_cap {
+        let win = PauseWindowState::Open {
+            until_epoch: Some(until as u64),
+        };
+        match check_pause_window_fit(
+            &win,
+            Utc::now().timestamp().max(0) as u64,
+            effective_max_secs,
+        ) {
+            Ok(cap) => effective_max_secs = cap,
+            Err(reason) => {
+                return AcquireOutcome::Wait {
+                    reason,
+                    cause: Some(WaitCause::PauseWindow),
+                    backoff: Duration::from_secs(1),
                 }
             }
         }
@@ -2221,9 +2483,62 @@ fn try_acquire_once(
     AcquireOutcome::Ready(AcquiredLease {
         active_files,
         _ram_guards: ram_guards,
+        cpu: CpuClaim::default(),
         effective_max_secs,
         pause_until_cap,
     })
+}
+
+/// A remote job that outlived its lease on one GPU still uses the cores of the whole host.
+fn sibling_fence(cfg: &KeelConfig, prep: &PreparedRun) -> Option<AcquireOutcome> {
+    if prep.cpu.is_none() {
+        return None;
+    }
+    prep.targets
+        .iter()
+        .filter_map(|t| cfg.node_by_lock_target(t))
+        .flat_map(|n| memory::host_nodes(cfg, n))
+        .filter(|n| !prep.targets.contains(&n.lock_target))
+        .find_map(|n| {
+            let rec = unverified_remote_scope_for_target(cfg, &n.lock_target).ok()??;
+            Some(AcquireOutcome::Wait {
+                reason: format!(
+                    "cores on {} may still be used by remote scope {} (lease {})",
+                    rec.host, rec.unit, rec.lease_id
+                ),
+                cause: Some(WaitCause::Machine),
+                backoff: Duration::from_secs(1),
+            })
+        })
+}
+
+/// Pass every gate, cores last: a lease that anything else holds back never reserves cores, and
+/// one that waits for cores holds neither GPU locks nor RAM.
+fn try_acquire(
+    cfg: &KeelConfig,
+    prep: &PreparedRun,
+    layouts: &[TargetLayout],
+    tickets: &[HeldTicket],
+    claim: &mut CpuClaim,
+) -> AcquireOutcome {
+    let check_load = !prep.no_preflight;
+    if let Err(denied) = claim.peek(cfg, &prep.targets, prep.cpu, check_load) {
+        return denied.into();
+    }
+    let outcome =
+        sibling_fence(cfg, prep).unwrap_or_else(|| try_acquire_once(cfg, prep, layouts, tickets));
+    let AcquireOutcome::Ready(mut acquired) = outcome else {
+        claim.blocked_elsewhere();
+        return outcome;
+    };
+    let spec = prep.ticket_spec(cfg);
+    match claim.commit(cfg, &prep.targets, &spec, prep.auto_place, check_load) {
+        Ok(()) => {
+            acquired.cpu = std::mem::take(claim);
+            AcquireOutcome::Ready(acquired)
+        }
+        Err(denied) => denied.into(),
+    }
 }
 
 fn acquire_loop(
@@ -2233,28 +2548,28 @@ fn acquire_loop(
     tickets: &[HeldTicket],
     waits: &mut WaitLog,
 ) -> Result<AcquiredLease, AcquireExit> {
-    let deadline =
-        (prep.timeout_secs > 0).then(|| Instant::now() + Duration::from_secs(prep.timeout_secs));
+    let mut claim = CpuClaim::at(prep.cpu_position(tickets));
     let mut last_reason = String::new();
     let mut consecutive_same_wait = 0u32;
     loop {
-        if STOP_REQUESTED.load(Ordering::SeqCst) || prep.release_requested() {
-            return Err(AcquireExit::ExitCode(EXIT_SIGNAL));
+        if let Some(code) = prep.queue_exit() {
+            return Err(AcquireExit::ExitCode(code));
         }
-        match try_acquire_once(cfg, prep, layouts, tickets) {
+        match try_acquire(cfg, prep, layouts, tickets, &mut claim) {
             AcquireOutcome::Ready(acquired) => return Ok(acquired),
             AcquireOutcome::Fatal(err) => return Err(AcquireExit::Error(err)),
-            AcquireOutcome::Wait { reason, backoff } => {
+            AcquireOutcome::Wait {
+                reason,
+                cause,
+                backoff,
+            } => {
                 if reason != last_reason {
                     eprintln!("[keel] {}: waiting ({reason})", prep.lease_id);
-                    waits.held_by(&reason);
+                    waits.held_by(cause);
                     last_reason = reason;
                     consecutive_same_wait = 0;
                 } else {
                     consecutive_same_wait = consecutive_same_wait.saturating_add(1);
-                }
-                if deadline.is_some_and(|d| Instant::now() >= d) {
-                    return Err(AcquireExit::ExitCode(EXIT_TIMEOUT));
                 }
                 // Gently back off repeated identical waits up to 500 ms so queued waiters stay low-CPU.
                 let scaled = if consecutive_same_wait >= 4 && backoff < Duration::from_millis(500) {
@@ -2262,7 +2577,7 @@ fn acquire_loop(
                 } else {
                     backoff
                 };
-                std::thread::sleep(scaled);
+                prep.sleep_queued(scaled);
             }
         }
     }
@@ -2278,19 +2593,14 @@ fn acquire_auto(
     tickets: &mut Vec<HeldTicket>,
     waits: &mut WaitLog,
 ) -> Result<AcquiredLease, AcquireExit> {
-    let deadline =
-        (prep.timeout_secs > 0).then(|| Instant::now() + Duration::from_secs(prep.timeout_secs));
     let mut candidates = std::mem::take(&mut prep.targets);
+    let position = prep.cpu_position(tickets);
+    let mut claims: Vec<CpuClaim> = candidates.iter().map(|_| CpuClaim::at(position)).collect();
     let mut next_try = vec![Instant::now(); candidates.len()];
     let mut reasons = vec![String::new(); candidates.len()];
+    let mut causes = vec![None; candidates.len()];
     let mut last_summary = String::new();
-    let result = loop {
-        if STOP_REQUESTED.load(Ordering::SeqCst) || prep.release_requested() {
-            break Err(AcquireExit::ExitCode(EXIT_SIGNAL));
-        }
-        if deadline.is_some_and(|d| Instant::now() >= d) {
-            break Err(AcquireExit::ExitCode(EXIT_TIMEOUT));
-        }
+    let result = 'acquire: loop {
         let state = (!prep.no_preflight)
             .then(|| load_fresh_state(cfg, 30))
             .flatten();
@@ -2307,7 +2617,14 @@ fn acquire_auto(
             .collect();
         let mut failed = Vec::new();
         let mut won = None;
-        for i in rank_candidates(cfg, &candidates, &free_gb) {
+        let fits: Vec<bool> = candidates
+            .iter()
+            .map(|t| cpu::fits_now(cfg, t, &prep.lease_id, prep.cpu, state.as_ref()))
+            .collect();
+        for i in rank_candidates(cfg, &candidates, &fits, &free_gb) {
+            if let Some(code) = prep.queue_exit() {
+                break 'acquire Err(AcquireExit::ExitCode(code));
+            }
             if Instant::now() < next_try[i] {
                 continue;
             }
@@ -2315,21 +2632,27 @@ fn acquire_auto(
             let outcome = if let Err(e) = prep.bind_targets(cfg, vec![target.clone()]) {
                 AcquireOutcome::Fatal(e)
             } else if layouts.is_empty() {
-                try_acquire_once(cfg, prep, &[], &[])
+                try_acquire(cfg, prep, &[], &[], &mut claims[i])
             } else {
-                try_acquire_once(cfg, prep, &layouts[i..=i], &tickets[i..=i])
+                try_acquire(cfg, prep, &layouts[i..=i], &tickets[i..=i], &mut claims[i])
             };
             match outcome {
                 AcquireOutcome::Ready(acquired) => {
                     won = Some((i, acquired));
                     break;
                 }
-                AcquireOutcome::Wait { reason, backoff } => {
+                AcquireOutcome::Wait {
+                    reason,
+                    cause,
+                    backoff,
+                } => {
                     next_try[i] = Instant::now() + backoff.max(Duration::from_millis(200));
                     reasons[i] = reason;
+                    causes[i] = cause;
                 }
                 AcquireOutcome::Fatal(reason) => {
                     reasons[i] = reason;
+                    causes[i] = None;
                     failed.push(i);
                 }
             }
@@ -2354,7 +2677,9 @@ fn acquire_auto(
                 layouts.remove(i);
                 tickets.remove(i);
             }
+            claims.remove(i);
             next_try.remove(i);
+            causes.remove(i);
             last_failure = reasons.remove(i);
             eprintln!(
                 "[keel] {}: {} can never take this lease ({last_failure})",
@@ -2375,11 +2700,11 @@ fn acquire_auto(
             .join("; ");
         if summary != last_summary {
             eprintln!("[keel] {}: waiting ({summary})", prep.lease_id);
-            waits.held_by(&summary);
+            waits.held_by(causes.iter().flatten().next().copied());
             last_summary = summary;
         }
         let wake = next_try.iter().min().copied().unwrap_or_else(Instant::now);
-        std::thread::sleep(
+        prep.sleep_queued(
             wake.saturating_duration_since(Instant::now())
                 .clamp(Duration::from_millis(50), Duration::from_secs(2)),
         );
@@ -2391,8 +2716,14 @@ fn acquire_auto(
     result
 }
 
-/// Auto-placement order: fewest live leases, then most free RAM per telemetry, then name.
-fn rank_candidates(cfg: &KeelConfig, candidates: &[String], free_gb: &[Option<f64>]) -> Vec<usize> {
+/// Auto-placement order: hosts with the requested cores free, then fewest live leases, then most
+/// free RAM per telemetry, then name.
+fn rank_candidates(
+    cfg: &KeelConfig,
+    candidates: &[String],
+    fits: &[bool],
+    free_gb: &[Option<f64>],
+) -> Vec<usize> {
     let lock_root = cfg.effective_lock_dir();
     let leases: Vec<usize> = candidates
         .iter()
@@ -2400,12 +2731,41 @@ fn rank_candidates(cfg: &KeelConfig, candidates: &[String], free_gb: &[Option<f6
         .collect();
     let mut order: Vec<usize> = (0..candidates.len()).collect();
     order.sort_by(|&a, &b| {
-        leases[a].cmp(&leases[b]).then_with(|| {
-            let free = |i: usize| free_gb[i].unwrap_or(f64::NEG_INFINITY);
-            free(b).total_cmp(&free(a))
-        })
+        fits[b]
+            .cmp(&fits[a])
+            .then_with(|| leases[a].cmp(&leases[b]))
+            .then_with(|| {
+                let free = |i: usize| free_gb[i].unwrap_or(f64::NEG_INFINITY);
+                free(b).total_cmp(&free(a))
+            })
     });
     order
+}
+
+fn lease_deadline(start: i64, max_secs: u64) -> i64 {
+    match max_secs {
+        0 => i64::MAX,
+        secs => start.saturating_add(i64::try_from(secs).unwrap_or(i64::MAX)),
+    }
+}
+
+/// The command line that runs a job inside its own systemd scope on an SSH host.
+fn remote_scope_cmd(unit: &str, setenv: &str, nice: bool, cmd: &[String]) -> String {
+    let escaped = cmd
+        .iter()
+        .map(|a| shell_escape(a))
+        .collect::<Vec<_>>()
+        .join(" ");
+    // Not `systemd-run --nice`, which refuses to start the job when it may not change priority.
+    let nice = if nice {
+        format!("nice -n {} ", cpu::BATCH_NICE)
+    } else {
+        String::new()
+    };
+    format!(
+        "systemd-run --user --scope --unit {}{setenv} --collect -- {nice}{escaped}",
+        unit.trim_end_matches(".scope")
+    )
 }
 
 fn spawn_leased_child(
@@ -2421,6 +2781,15 @@ fn spawn_leased_child(
     let lock_group = cfg.lock_group.as_deref();
     if let (Some(host), Some(unit)) = (&prep.remote_host, &prep.remote_unit) {
         let my_pid = std::process::id();
+        let path = lock_root
+            .join("remote-scopes")
+            .join(format!("{}.json", prep.lease_id));
+        if path.try_exists().map_err(|e| e.to_string())? {
+            return Err(format!(
+                "unverified prior remote scope for {}",
+                prep.lease_id
+            ));
+        }
         write_remote_scope_record(
             lock_root,
             lock_group,
@@ -2444,6 +2813,7 @@ fn spawn_leased_child(
         .map(AsRawFd::as_raw_fd)
         .collect();
     inherit_fds.extend(tickets.iter().map(|t| t.file.as_raw_fd()));
+    inherit_fds.extend(acquired.cpu.fds());
     inherit_fds.extend(prep.job_key.iter().map(KeyGuard::fd));
     inherit_fds.extend(holders_fd);
 
@@ -2484,27 +2854,23 @@ fn spawn_leased_child(
             .collect(),
         None => Vec::new(),
     };
+    let is_remote = prep.remote_host.is_some();
+    let cpu_env = acquired.cpu.cores().map_or_else(Vec::new, |cores| {
+        // The caller's own settings say nothing about a remote host.
+        cpu::thread_env(cores, |key| std::env::var(key).ok().filter(|_| !is_remote))
+    });
+    let nice = cpu::runs_nice(prep.cpu, prep.gpu_mode, prep.priority);
 
     let (program, program_args) =
         if let (Some(host), Some(unit)) = (&prep.remote_host, &prep.remote_unit) {
-            let escaped = prep
-                .cmd
-                .iter()
-                .map(|a| shell_escape(a))
-                .collect::<Vec<_>>()
-                .join(" ");
             let mut setenv_flag = cuda_visible_devices
                 .as_deref()
                 .map(|devs| format!(" --setenv=CUDA_VISIBLE_DEVICES={devs}"))
                 .unwrap_or_default();
-            for (key, val) in &selected_env {
+            for (key, val) in selected_env.iter().chain(&cpu_env) {
                 setenv_flag.push_str(&format!(" --setenv={key}={}", shell_escape(val)));
             }
-            let remote_cmd = format!(
-                "systemd-run --user --scope --unit {}{setenv_flag} --collect -- {}",
-                unit.trim_end_matches(".scope"),
-                escaped
-            );
+            let remote_cmd = remote_scope_cmd(unit, &setenv_flag, nice, &prep.cmd);
             let mut args: Vec<String> = SSH_BASE_OPTS.iter().map(|s| (*s).into()).collect();
             args.extend(
                 [
@@ -2536,17 +2902,27 @@ fn spawn_leased_child(
         }
     }
     command.envs(selected_env.iter().map(|(k, v)| (k, v)));
+    if !is_remote && !cpu_env.is_empty() {
+        command.envs(cpu_env);
+        command.env(cpu::LEASE_ENV, &prep.lease_id);
+    }
     if prep.auto_place && selected_env.len() == 1 {
         // A selected node without an SSH host must not inherit an outer run's value.
         command.env_remove("KEEL_SELECTED_SSH_HOST");
     }
     unsafe {
         command.pre_exec(move || {
-            libc::setsid();
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if nice && libc::getpriority(libc::PRIO_PROCESS, 0) < cpu::BATCH_NICE {
+                // Best effort: a job that keeps its normal priority is still a good job.
+                libc::setpriority(libc::PRIO_PROCESS, 0, cpu::BATCH_NICE);
+            }
             for &fd in &inherit_fds {
                 let flags = libc::fcntl(fd, libc::F_GETFD);
-                if flags >= 0 {
-                    libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
+                if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                    return Err(std::io::Error::last_os_error());
                 }
             }
             Ok(())
@@ -2554,7 +2930,9 @@ fn spawn_leased_child(
     }
 
     let child = command.spawn().map_err(|e| {
-        remove_remote_scope_record(lock_root, lock_group, &prep.lease_id);
+        if prep.remote_host.is_some() {
+            remove_remote_scope_record(lock_root, lock_group, &prep.lease_id);
+        }
         format!("failed spawning command: {e}")
     })?;
     let child_pid = child.id();
@@ -2565,6 +2943,7 @@ fn spawn_leased_child(
         &prep.lease_id,
         child_pid,
     );
+    acquired.cpu.record_child(child_pid);
     if prep.gpu_mode == GpuMode::Exclusive {
         for (layout, ticket) in layouts.iter().zip(tickets.iter()) {
             if let Err(e) =
@@ -2603,7 +2982,7 @@ fn monitor_child(
     };
     let mut last_pause_recheck = Instant::now();
     let mut pause_until_cap = acquired.pause_until_cap;
-    let mut remote_probe_failures = 0u32;
+    let mut remote_probe_failures = vec![0; prep.pause_watchers.len()];
 
     loop {
         if prep.release_requested() {
@@ -2645,6 +3024,7 @@ fn monitor_child(
                 &prep.pause_watchers,
                 &mut pause_until_cap,
                 &mut remote_probe_failures,
+                max_dur.saturating_sub(start_instant.elapsed()),
             ) {
                 eprintln!(
                     "[keel] {}: {reason}, stopping job immediately",
@@ -2690,17 +3070,30 @@ fn check_running_pause_windows(
     cfg: &KeelConfig,
     watchers: &[(Option<String>, String)],
     pause_until_cap: &mut Option<i64>,
-    consecutive_remote_failures: &mut u32,
+    consecutive_remote_failures: &mut [u32],
+    remaining: Duration,
 ) -> Option<String> {
-    let now_ts = Utc::now().timestamp();
-    for (host, wf) in watchers {
-        match probe_pause_window_live(cfg, host.as_deref(), wf) {
+    let started = Instant::now();
+    for ((host, wf), failures) in watchers.iter().zip(consecutive_remote_failures) {
+        let mut timeout = remaining
+            .saturating_sub(started.elapsed())
+            .min(Duration::from_secs(REMOTE_CMD_TIMEOUT_SECS));
+        if let Some(until) = *pause_until_cap {
+            let left = until
+                .saturating_sub(PAUSE_STOP_BUFFER_I64)
+                .saturating_sub(Utc::now().timestamp());
+            timeout = timeout.min(Duration::from_secs(left.max(0) as u64));
+        }
+        if timeout.is_zero() {
+            return Some("run or pause window deadline reached".into());
+        }
+        match probe_pause_window_live(cfg, host.as_deref(), wf, timeout) {
             Ok(PauseWindowState::Open {
                 until_epoch: Some(u),
             }) => {
-                *consecutive_remote_failures = 0;
+                *failures = 0;
                 let u_i64 = u as i64;
-                if now_ts < u_i64 - PAUSE_STOP_BUFFER_I64 {
+                if Utc::now().timestamp() < u_i64 - PAUSE_STOP_BUFFER_I64 {
                     *pause_until_cap = Some(pause_until_cap.map_or(u_i64, |prev| prev.min(u_i64)));
                 } else {
                     return Some("pause window deadline reached".into());
@@ -2717,8 +3110,8 @@ fn check_running_pause_windows(
             }
             Err(e) => {
                 if host.is_some() {
-                    *consecutive_remote_failures += 1;
-                    if *consecutive_remote_failures < MAX_REMOTE_PAUSE_PROBE_FAILURES {
+                    *failures += 1;
+                    if *failures < MAX_REMOTE_PAUSE_PROBE_FAILURES {
                         continue;
                     }
                 }
@@ -2778,6 +3171,8 @@ struct WaiterRecord {
     notify_target: Option<String>,
     gpu_mode: GpuMode,
     ram_gb: f64,
+    #[serde(default, skip_serializing_if = "CpuRequest::is_none")]
+    cpu: CpuRequest,
     pid: u32,
     birth: String,
 }
@@ -2811,27 +3206,29 @@ fn write_waiter_record(cfg: &KeelConfig, prep: &PreparedRun) -> Result<WaiterRec
         notify_target: prep.notify_target.clone(),
         gpu_mode: prep.gpu_mode,
         ram_gb: prep.ram_gb,
+        cpu: prep.cpu,
         pid,
         birth: proc_birth(pid),
     };
     let path = dir.join(format!("{}.json", prep.lease_id));
-    let body = serde_json::to_string(&rec).map_err(|e| format!("waiter json: {e}"))?;
-    atomic_write(&path, body.as_bytes(), 0o644)?;
-    safe_group_perms(&path, 0o644, resolve_lock_gid(lock_group));
+    let body = serde_json::to_vec(&rec).map_err(|e| format!("waiter json: {e}"))?;
+    let gid = resolve_lock_gid(lock_group);
+    // A second explicit --lease-id must not overwrite a live waiter's
+    // records (including RAM reservations on another GPU of the same host).
+    let _lock = lock_shared_file(&dir.join(".register.lock"), gid)
+        .map_err(|e| format!("lock waiters: {e}"))?;
+    if path.try_exists().map_err(|e| e.to_string())? {
+        let existing_dead = fs::read(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<WaiterRecord>(&raw).ok())
+            .is_some_and(|existing| waiter_is_dead(existing.pid, &existing.birth));
+        if !existing_dead {
+            return Err(format!("lease {} already has a waiter", prep.lease_id));
+        }
+    }
+    atomic_write(&path, &body, 0o644)?;
+    safe_group_perms(&path, 0o644, gid);
     Ok(WaiterRecordGuard(path))
-}
-
-/// A failed process probe is not evidence that the waiter died.
-fn waiter_is_dead(rec: &WaiterRecord) -> bool {
-    if rec.pid <= 1 {
-        return true;
-    }
-    if unsafe { libc::kill(rec.pid as i32, 0) } != 0 {
-        return std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
-    }
-    proc_identity(rec.pid).is_some_and(|(_, comm, birth)| {
-        comm.contains("<defunct>") || (!rec.birth.is_empty() && birth != rec.birth)
-    })
 }
 
 fn read_waiter_records(cfg: &KeelConfig) -> impl Iterator<Item = (PathBuf, WaiterRecord)> {
@@ -2854,7 +3251,7 @@ fn read_waiter_records(cfg: &KeelConfig) -> impl Iterator<Item = (PathBuf, Waite
 fn report_dead_waiters(cfg: &KeelConfig) -> Vec<String> {
     let mut dead = Vec::new();
     for (path, rec) in read_waiter_records(cfg) {
-        if !waiter_is_dead(&rec) {
+        if !waiter_is_dead(rec.pid, &rec.birth) {
             continue;
         }
         let line = format!(
@@ -2982,6 +3379,13 @@ fn notify_job(cfg: &KeelConfig, rec: &JobRecord, event: &NotifyEvent) {
 fn claim_durable_job(cfg: &KeelConfig, prep: &PreparedRun) -> Result<Option<DurableJob>, String> {
     let store = JobStore::at(cfg);
     let Some(found) = store.load(&prep.lease_id) else {
+        if store
+            .record_path(&prep.lease_id)
+            .try_exists()
+            .map_err(|e| e.to_string())?
+        {
+            return Err(format!("unreadable durable job {}", prep.lease_id));
+        }
         return Ok(None);
     };
     if !found.is_mine() {
@@ -3001,10 +3405,7 @@ fn claim_durable_job(cfg: &KeelConfig, prep: &PreparedRun) -> Result<Option<Dura
                 rec.state.as_str()
             ));
         }
-        if rec.waiter_pid > 1
-            && rec.waiter_pid != pid
-            && waiter_liveness(rec, now) == Liveness::Alive
-        {
+        if rec.waiter_pid > 1 && waiter_liveness(rec, now) == Liveness::Alive {
             return Err(format!(
                 "job {} already has a live waiter (pid {})",
                 rec.lease_id, rec.waiter_pid
@@ -3023,6 +3424,7 @@ fn claim_durable_job(cfg: &KeelConfig, prep: &PreparedRun) -> Result<Option<Dura
         id: rec.lease_id,
         restore: rec.ticket_seq.zip(rec.ticket_created_at),
         queue_timeout_secs: rec.timeout_secs,
+        expires_at: rec.expires_at,
     }))
 }
 
@@ -3034,34 +3436,20 @@ fn enter_queue(
     let (lock_root, lock_group) = (cfg.effective_lock_dir(), cfg.lock_group.as_deref());
     let mut layouts = Vec::with_capacity(prep.targets.len());
     for t in &prep.targets {
-        layouts.push(ensure_target_layout(lock_root, lock_group, t)?);
+        match ensure_target_layout(lock_root, lock_group, t) {
+            Ok(layout) => layouts.push(layout),
+            Err(e) if prep.auto_place => eprintln!("[keel] skipping {t}: {e}"),
+            Err(e) => return Err(e),
+        }
+    }
+    if layouts.is_empty() {
+        return Err("no candidate has a usable lock directory".into());
     }
     let restore = prep.durable.as_ref().and_then(|job| job.restore);
-    let tickets = create_gang_tickets_at(
-        &layouts,
-        &TicketSpec {
-            owner: &prep.safe_owner,
-            priority: prep.priority,
-            ram_gb: prep.ram_gb,
-            gpu_mode: prep.gpu_mode,
-            interruptible: prep.interruptible,
-            lease_id: &prep.lease_id,
-            cmd: &prep.cmd,
-            lock_group,
-            private_patterns: &cfg.private_caller_patterns,
-        },
-        restore,
-        prep.auto_place,
-    )?;
-    if let (Some(job), None, Some(first)) = (&prep.durable, restore, tickets.first()) {
-        let (seq, at) = (first.meta.seq, first.meta.created_at);
-        if let Err(e) = job.store.update(&job.id, |rec| {
-            rec.ticket_seq = Some(seq);
-            rec.ticket_created_at = Some(at);
-            Ok(())
-        }) {
-            eprintln!("[keel] {}: warning: queue position not saved ({e})", job.id);
-        }
+    let tickets =
+        create_gang_tickets_at(&layouts, &prep.ticket_spec(cfg), restore, prep.auto_place)?;
+    if let Some(first) = tickets.first() {
+        prep.save_position((first.meta.seq, first.meta.created_at));
     }
     Ok((layouts, tickets))
 }
@@ -3164,14 +3552,12 @@ fn run_lease_inner(
         }
     }
     prep.durable = claim_durable_job(cfg, &prep)?;
-    if prep.release_requested() {
-        return Ok(close_before_start(cfg, &prep, EXIT_SIGNAL, notify_hook));
+    if let Some(code) = prep.queue_exit() {
+        return Ok(close_before_start(cfg, &prep, code, notify_hook));
     }
     // A durable job is tracked by its job record; a plain run leaves a waiter record instead.
     let _waiter_record = if prep.durable.is_none() {
-        write_waiter_record(cfg, &prep)
-            .map_err(|e| eprintln!("[keel] {}: warning: no waiter record ({e})", prep.lease_id))
-            .ok()
+        Some(write_waiter_record(cfg, &prep)?)
     } else {
         None
     };
@@ -3202,6 +3588,9 @@ fn run_lease_inner(
 
     let mut waits = WaitLog::default();
     let acquired = if prep.auto_place {
+        if prep.gpu_mode != GpuMode::None && layouts.len() != prep.targets.len() {
+            prep.targets = layouts.iter().map(|l| l.target.clone()).collect();
+        }
         acquire_auto(cfg, &mut prep, &mut layouts, &mut tickets, &mut waits)
     } else {
         acquire_loop(cfg, &prep, &layouts, &tickets, &mut waits)
@@ -3209,25 +3598,28 @@ fn run_lease_inner(
     if let Some(r) = &mut receipt {
         r.waited_for(waits.longest());
     }
+    let close_before_grant = |receipt: Option<ReceiptWriter>, code: i32| {
+        if let Some(r) = receipt {
+            let (reason, detail) = if code == EXIT_TIMEOUT {
+                (EndReason::QueueTimeout, "no lease within the queue timeout")
+            } else {
+                (
+                    EndReason::InterruptedBeforeGrant,
+                    "signalled while waiting in the queue",
+                )
+            };
+            r.close(
+                Ending::without_command(reason, Some(code), detail),
+                Release::NotGranted,
+            );
+        }
+    };
     let acquired = match acquired {
         Ok(a) => a,
         // Leave the queue before reporting, so the job never shows as both queued and closed.
         Err(AcquireExit::ExitCode(code)) => {
             drop(tickets);
-            if let Some(r) = receipt.take() {
-                let (reason, detail) = if code == EXIT_TIMEOUT {
-                    (EndReason::QueueTimeout, "no lease within the queue timeout")
-                } else {
-                    (
-                        EndReason::InterruptedBeforeGrant,
-                        "signalled while waiting in the queue",
-                    )
-                };
-                r.close(
-                    Ending::without_command(reason, Some(code), detail),
-                    Release::NotGranted,
-                );
-            }
+            close_before_grant(receipt.take(), code);
             return Ok(close_before_start(cfg, &prep, code, notify_hook));
         }
         Err(AcquireExit::Error(e)) => {
@@ -3242,30 +3634,45 @@ fn run_lease_inner(
             return Err(e);
         }
     };
-    if let Some(r) = &mut receipt {
-        r.granted(&prep.targets, acquired.effective_max_secs);
+    if let Some(code) = prep.queue_exit() {
+        drop(acquired);
+        drop(tickets);
+        close_before_grant(receipt.take(), code);
+        return Ok(close_before_start(cfg, &prep, code, notify_hook));
     }
-
+    if let Some(r) = &mut receipt {
+        r.granted(
+            &prep.targets,
+            acquired.effective_max_secs,
+            acquired.cpu.cores(),
+        );
+    }
     let start_ts = Utc::now().timestamp();
-    let max_until = start_ts
-        + if acquired.effective_max_secs > 0 {
-            acquired.effective_max_secs as i64
-        } else {
-            86_400
-        };
+    let max_until = lease_deadline(start_ts, acquired.effective_max_secs);
     // Write-ahead: once a durable job is marked running it is never started again, even if this
     // process dies before the command is launched.
     if let Some(job) = &prep.durable {
+        let mut interrupted = None;
         if let Err(e) = job.store.update(&job.id, |rec| {
+            if rec.state != JobState::Queued || rec.waiter_pid != std::process::id() {
+                return Err("lost queued job claim".into());
+            }
+            interrupted = prep.queue_exit();
+            if interrupted.is_some() {
+                return Err("queue closed before start".into());
+            }
             rec.state = JobState::Running;
             rec.started_at = Some(start_ts);
             // An auto-placed job now names the node it runs on.
             rec.targets.clone_from(&prep.targets);
             Ok(())
         }) {
-            let e = format!("could not mark job running ({e})");
-            fail_before_start(cfg, &prep, &e, notify_hook);
-            return Err(e);
+            drop(acquired);
+            drop(tickets);
+            if let Some(code) = interrupted {
+                return Ok(close_before_start(cfg, &prep, code, notify_hook));
+            }
+            return Err(format!("could not mark job running ({e})"));
         }
     }
     let mut holders = match &receipt {
@@ -3319,11 +3726,23 @@ fn run_lease_inner(
         });
     }
 
-    maybe_notify(cfg, &prep, &NotifyEvent::Started, notify_hook);
-    let (exit_code, ending) = monitor_child(
-        cfg, &prep, &layouts, &tickets, &acquired, &mut child, limit_from,
-    );
-    let remote_verified = cleanup_remote_scope(cfg, &prep, max_until);
+    let mut monitor = || {
+        let (code, ending) = monitor_child(
+            cfg, &prep, &layouts, &tickets, &acquired, &mut child, limit_from,
+        );
+        let remote_verified = cleanup_remote_scope(cfg, &prep, max_until);
+        (code, ending, remote_verified)
+    };
+    // Notifier retries may outlast a short TTL or a closing pause window.
+    let (exit_code, ending, remote_verified) = if prep.notify_target.is_some() {
+        std::thread::scope(|scope| {
+            let running = scope.spawn(monitor);
+            maybe_notify(cfg, &prep, &NotifyEvent::Started, notify_hook);
+            running.join().unwrap()
+        })
+    } else {
+        monitor()
+    };
     if prep.gpu_mode == GpuMode::Exclusive {
         for (layout, ticket) in layouts.iter().zip(tickets.iter()) {
             clear_holder_json(&layout.state_dir, &ticket.meta.ticket);
@@ -3400,9 +3819,9 @@ pub(crate) fn pgroup_alive(pgid: i32) -> bool {
 fn terminate_child_pgroup(child: &mut Child, grace: Duration) -> Option<Ended> {
     let pgid = child.id() as i32;
     unsafe { libc::killpg(pgid, libc::SIGTERM) };
-    let end = Instant::now() + grace;
+    let started = Instant::now();
     let mut ended = None;
-    while Instant::now() < end {
+    while started.elapsed() < grace {
         if ended.is_none() {
             ended = child.try_wait().ok().flatten().map(Ended::now);
         }
@@ -3425,6 +3844,7 @@ pub struct EnqueueOptions {
     /// Run on whichever one of `targets` can take the lease first (`--node auto`).
     pub auto_place: bool,
     pub ram_gb: f64,
+    pub cpu: CpuRequest,
     pub gpu_mode: GpuMode,
     pub priority: Priority,
     pub max_secs: u64,
@@ -3474,6 +3894,7 @@ fn enqueue_lease_internal(
         targets: opts.targets.clone(),
         auto_place: opts.auto_place,
         ram_gb: opts.ram_gb,
+        cpu: opts.cpu,
         gpu_mode: opts.gpu_mode,
         priority: opts.priority,
         max_secs: opts.max_secs,
@@ -3512,6 +3933,7 @@ fn enqueue_lease_internal(
             notify_target: prep.notify_target.clone(),
             gpu_mode: prep.gpu_mode,
             ram_gb: prep.ram_gb,
+            cpu: prep.cpu,
             priority: prep.priority,
             max_secs: prep.max_secs,
             timeout_secs: prep.timeout_secs,
@@ -3525,10 +3947,8 @@ fn enqueue_lease_internal(
                 .iter()
                 .filter_map(|key| std::env::var(key).ok().map(|val| (key.clone(), val)))
                 .collect(),
-            config_path: opts
-                .config_path
-                .as_ref()
-                .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone())),
+            config_path: crate::config::explicit_config_path(opts.config_path.as_deref())?
+                .map(|p| fs::canonicalize(&p).unwrap_or(p)),
             keel_bin: bin.clone(),
             uid: unsafe { libc::getuid() },
             submitted_at: now,
@@ -3627,6 +4047,11 @@ fn spawn_detached_waiter(
         "--lease-id",
         &rec.lease_id,
     ]);
+    if !rec.cpu.is_none() {
+        cmd.args(["--cpu", &rec.cpu.to_string()]);
+    }
+    // The waiter outlives a CPU lease it was queued from, so it is not part of that lease.
+    cmd.env_remove(cpu::LEASE_ENV);
     if let Some(nt) = &rec.notify_target {
         cmd.args(["--notify", nt]);
     }
@@ -3776,6 +4201,8 @@ pub struct QueueViewEntry {
     pub targets: Vec<String>,
     pub gpu_mode: GpuMode,
     pub ram_gb: f64,
+    #[serde(default, skip_serializing_if = "CpuRequest::is_none")]
+    pub cpu: CpuRequest,
     pub owner: String,
     pub source: String,
     /// When the lease entered the queue (epoch seconds), if known.
@@ -3840,6 +4267,7 @@ pub fn list_queue(cfg: &KeelConfig) -> Result<Vec<QueueViewEntry>, String> {
                     targets: vec![target.clone()],
                     gpu_mode: t.gpu_mode,
                     ram_gb: t.ram_gb,
+                    cpu: t.cpu,
                     owner: t.owner,
                     source: "flock".into(),
                     queued_at: (t.created_at > 0.0).then_some(t.created_at as i64),
@@ -3863,6 +4291,7 @@ pub fn list_queue(cfg: &KeelConfig) -> Result<Vec<QueueViewEntry>, String> {
                     targets: vec![target.clone()],
                     gpu_mode: lease.gpu_mode,
                     ram_gb: lease.ram_gb,
+                    cpu: CpuRequest::default(),
                     owner: lease.owner,
                     source: "reservation".into(),
                     queued_at: None,
@@ -3870,6 +4299,33 @@ pub fn list_queue(cfg: &KeelConfig) -> Result<Vec<QueueViewEntry>, String> {
                 });
             }
         }
+    }
+    for t in cpu::all_tickets(cfg) {
+        let id = t.lease_id.unwrap_or(t.ticket);
+        if let Some(row) = out.iter_mut().find(|row| row.id == id) {
+            row.cpu = t.cpu;
+            if row.source == "cpu" && !row.targets.contains(&t.target) {
+                row.targets.push(t.target);
+            }
+            continue;
+        }
+        out.push(QueueViewEntry {
+            id,
+            state: if t.cpu_since.is_some() {
+                LeaseState::Active
+            } else {
+                LeaseState::Queued
+            },
+            priority: t.priority.unwrap_or(Priority::P1).as_str().into(),
+            targets: vec![t.target],
+            gpu_mode: t.gpu_mode,
+            ram_gb: t.ram_gb,
+            cpu: t.cpu,
+            owner: t.owner,
+            source: "cpu".into(),
+            queued_at: Some(t.created_at as i64),
+            auto_place: t.auto_place,
+        });
     }
     // Durable jobs with no live ticket: a lost waiter awaiting restart, or a GPU-less job.
     let now = Utc::now().timestamp();
@@ -3899,6 +4355,7 @@ pub fn list_queue(cfg: &KeelConfig) -> Result<Vec<QueueViewEntry>, String> {
             targets: rec.targets,
             gpu_mode: rec.gpu_mode,
             ram_gb: rec.ram_gb,
+            cpu: rec.cpu,
             owner: rec.owner,
             source: "durable".into(),
             queued_at: Some(rec.submitted_at),
@@ -3913,7 +4370,10 @@ pub fn list_queue(cfg: &KeelConfig) -> Result<Vec<QueueViewEntry>, String> {
             }
             continue;
         }
-        if rec.gpu_mode == GpuMode::None && rec.ram_gb > 0.0 && !waiter_is_dead(&rec) {
+        if rec.gpu_mode == GpuMode::None
+            && (rec.ram_gb > 0.0 || !rec.cpu.is_none())
+            && !waiter_is_dead(rec.pid, &rec.birth)
+        {
             out.push(QueueViewEntry {
                 id: rec.lease_id,
                 state: LeaseState::Queued,
@@ -3921,6 +4381,7 @@ pub fn list_queue(cfg: &KeelConfig) -> Result<Vec<QueueViewEntry>, String> {
                 targets: rec.targets,
                 gpu_mode: rec.gpu_mode,
                 ram_gb: rec.ram_gb,
+                cpu: rec.cpu,
                 owner: rec.owner,
                 source: "waiter".into(),
                 queued_at: rec.created_at,
@@ -3981,7 +4442,7 @@ pub fn release_lease(cfg: &KeelConfig, lease_id: &str) -> Result<String, String>
                 &fs::read_to_string(&scope_path).map_err(|e| format!("read scope: {e}"))?,
             )
             .map_err(|e| format!("parse scope: {e}"))?;
-            if rec.lease_id != lease_id {
+            if !rec.matches_id(lease_id) {
                 return Err(format!(
                     "refusing to release mismatched remote scope record '{lease_id}'"
                 ));
@@ -4000,9 +4461,10 @@ pub fn release_lease(cfg: &KeelConfig, lease_id: &str) -> Result<String, String>
         }
     }
 
-    let my_uid = unsafe { libc::getuid() };
-    for target in &discover_lock_targets(lock_root, &cfg.known_lock_targets()) {
-        let tdir = lock_root.join(target).join("tickets");
+    let targets = discover_lock_targets(lock_root, &cfg.known_lock_targets());
+    let queues = ["tickets", "state/cpu/tickets"];
+    for (target, queue) in targets.iter().flat_map(|t| queues.map(|q| (t, q))) {
+        let tdir = lock_root.join(target).join(queue);
         if !tdir.exists() {
             continue;
         }
@@ -4011,38 +4473,7 @@ pub fn release_lease(cfg: &KeelConfig, lease_id: &str) -> Result<String, String>
                 .into_iter()
                 .find(|(m, _)| m.lease_id.as_deref() == Some(lease_id) || m.ticket == lease_id)
             {
-                if file_uid != my_uid {
-                    return Err(format!("refusing to signal lease {lease_id}: ticket file owned by uid {file_uid} != {my_uid}"));
-                }
-                if t.birth.is_empty() {
-                    return Err(format!(
-                        "refusing to signal lease {lease_id}: missing process birth timestamp"
-                    ));
-                }
-                let (proc_uid, comm, cur_birth) = proc_identity(t.pid).ok_or_else(|| {
-                    format!(
-                        "refusing to signal lease {lease_id}: pid {} not verifiable",
-                        t.pid
-                    )
-                })?;
-                if proc_uid != my_uid || cur_birth != t.birth {
-                    return Err(format!(
-                        "refusing to signal lease {lease_id}: PID/UID/birth mismatch"
-                    ));
-                }
-                let comm_low = comm.to_ascii_lowercase();
-                let is_keel_bin = comm_low == "keel"
-                    || comm_low.starts_with("keel-")
-                    || comm_low.starts_with("keel.");
-                if !is_keel_bin {
-                    return Err(format!(
-                        "refusing to signal lease {lease_id}: target pid {} is '{comm}', not keel",
-                        t.pid
-                    ));
-                }
-                if t.pid != std::process::id() {
-                    unsafe { libc::kill(t.pid as i32, libc::SIGTERM) };
-                }
+                signal_verified(lease_id, file_uid, t.pid, &t.birth)?;
                 return Ok(format!(
                     "Signalled verified keel lease {lease_id} (pid {}) on {target}",
                     t.pid
@@ -4050,20 +4481,73 @@ pub fn release_lease(cfg: &KeelConfig, lease_id: &str) -> Result<String, String>
             }
         }
     }
+    // A run without a GPU holds no ticket while another gate blocks it, only its waiter record.
+    if let Some((rec, file_uid)) = open_waiter_record(cfg, lease_id) {
+        signal_verified(lease_id, file_uid, rec.pid, &rec.birth)?;
+        return Ok(format!(
+            "Signalled verified keel lease {lease_id} (pid {})",
+            rec.pid
+        ));
+    }
     Err(format!("lease '{lease_id}' not found"))
+}
+
+/// A waiter record and the owner of the very file it was read from.
+fn open_waiter_record(cfg: &KeelConfig, lease_id: &str) -> Option<(WaiterRecord, u32)> {
+    if !is_valid_lease_id(lease_id) {
+        return None;
+    }
+    let dir = cfg.effective_lock_dir().join("waiters");
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(dir.join(format!("{lease_id}.json")))
+        .ok()?;
+    let uid = file.metadata().ok()?.uid();
+    let rec: WaiterRecord = serde_json::from_reader(file).ok()?;
+    (rec.lease_id == lease_id).then_some((rec, uid))
+}
+
+/// SIGTERM the supervisor named in a file this account owns, once the process proves to be it.
+fn signal_verified(lease_id: &str, file_uid: u32, pid: u32, birth: &str) -> Result<(), String> {
+    let my_uid = unsafe { libc::getuid() };
+    let refuse = |why: String| Err(format!("refusing to signal lease {lease_id}: {why}"));
+    if file_uid != my_uid {
+        return refuse(format!("ticket file owned by uid {file_uid} != {my_uid}"));
+    }
+    if birth.is_empty() {
+        return refuse("missing process birth timestamp".into());
+    }
+    let Some((proc_uid, comm, cur_birth)) = crate::telemetry::proc_identity_for(pid, birth) else {
+        return refuse(format!("pid {pid} not verifiable"));
+    };
+    if proc_uid != my_uid || cur_birth != birth {
+        return refuse("PID/UID/birth mismatch".into());
+    }
+    let comm_low = comm.to_ascii_lowercase();
+    let is_keel_bin =
+        comm_low == "keel" || comm_low.starts_with("keel-") || comm_low.starts_with("keel.");
+    if !is_keel_bin {
+        return refuse(format!("target pid {pid} is '{comm}', not keel"));
+    }
+    if pid != std::process::id() {
+        unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+    }
+    Ok(())
 }
 
 pub fn explain_lease(cfg: &KeelConfig, lease_id: &str) -> Result<String, String> {
     let lock_root = cfg.effective_lock_dir();
     if let Some(e) = list_queue(cfg)?.into_iter().find(|x| x.id == lease_id) {
         let mut lines = vec![format!(
-            "Lease {} [{}] — owner={} targets=[{}] gpu={} ram={:.1} GB prio={} source={}",
+            "Lease {} [{}] — owner={} targets=[{}] gpu={} ram={:.1} GB{} prio={} source={}",
             e.id,
             e.state,
             e.owner,
             e.targets_label(),
             e.gpu_mode,
             e.ram_gb,
+            cpu_label(e.cpu),
             e.priority,
             e.source
         )];
@@ -4074,6 +4558,9 @@ pub fn explain_lease(cfg: &KeelConfig, lease_id: &str) -> Result<String, String>
                 {
                     lines.push(format!("  - Blocked: {t} GPU lock is held"));
                 }
+            }
+            for reason in cpu::explain(cfg, &e.id) {
+                lines.push(format!("  - CPU: {reason}"));
             }
             if e.auto_place {
                 // Any one candidate is enough: report each on its own.
@@ -4105,6 +4592,15 @@ pub fn explain_lease(cfg: &KeelConfig, lease_id: &str) -> Result<String, String>
     Err(format!("lease '{lease_id}' not found"))
 }
 
+/// ` cpu=8` in a lease description; nothing for a lease that reserves no cores.
+fn cpu_label(cpu: CpuRequest) -> String {
+    if cpu.is_none() {
+        String::new()
+    } else {
+        format!(" cpu={cpu}")
+    }
+}
+
 /// Describe a durable job from its record (works after the job has left the queue).
 fn describe_job(rec: &JobRecord) -> String {
     let ts = |epoch: i64| {
@@ -4115,13 +4611,14 @@ fn describe_job(rec: &JobRecord) -> String {
     };
     let mut lines = vec![
         format!(
-            "Lease {} [{}] — owner={} targets=[{}] gpu={} ram={:.1} GB prio={} source=durable",
+            "Lease {} [{}] — owner={} targets=[{}] gpu={} ram={:.1} GB{} prio={} source=durable",
             rec.lease_id,
             rec.state.as_str(),
             rec.owner,
             rec.targets.join(","),
             rec.gpu_mode,
             rec.ram_gb,
+            cpu_label(rec.cpu),
             rec.priority
         ),
         format!(
@@ -4217,11 +4714,11 @@ pub fn daemon_tick(cfg: &KeelConfig, now_ts: i64) -> Result<DaemonTickReport, St
             let Ok(rec) = serde_json::from_str::<RemoteScopeRecord>(&raw) else {
                 continue;
             };
-            if !is_valid_lease_id(&rec.lease_id) || rec.lease_id != stem {
+            if !rec.matches_id(stem) {
                 continue;
             }
             verified_entry_names.insert(rec.lease_id.clone(), fname);
-            if rec.needs_fence_or_reap() || now_ts > rec.max_until {
+            if rec.needs_fence_or_reap() || rec.expired(now_ts) {
                 let already_present = remote_fences.iter().any(|f| match &f.reason {
                     FenceReason::DeadOwner { lease_id, .. }
                     | FenceReason::Orphaned { lease_id, .. }
@@ -4240,7 +4737,7 @@ pub fn daemon_tick(cfg: &KeelConfig, now_ts: i64) -> Result<DaemonTickReport, St
                             host: rec.host,
                             unit: rec.unit,
                         }
-                    } else if now_ts > rec.max_until {
+                    } else if rec.expired(now_ts) {
                         FenceReason::Expired {
                             lease_id: rec.lease_id,
                             host: rec.host,
@@ -4346,26 +4843,36 @@ pub fn format_queue_table(records: &[QueueViewEntry]) -> String {
     if records.is_empty() {
         return "Keel queue is empty (no active or waiting leases).\n".into();
     }
+    let show_cpu = records.iter().any(|r| !r.cpu.is_none());
+    let cpu = |v: String| {
+        if show_cpu {
+            format!("{v:<5} ")
+        } else {
+            String::new()
+        }
+    };
     let mut out = format!(
-        "{:<22} {:<8} {:<6} {:<18} {:<10} {:<7} {}\n{}\n",
+        "{:<22} {:<8} {:<6} {:<18} {:<10} {:<7} {}{}\n{}\n",
         "LEASE ID",
         "STATE",
         "PRIO",
         "TARGETS",
         "GPU",
         "RAM GB",
+        cpu("CPU".into()),
         "OWNER",
-        "-".repeat(87)
+        "-".repeat(if show_cpu { 93 } else { 87 })
     );
     for r in records {
         out.push_str(&format!(
-            "{:<22} {:<8} {:<6} {:<18} {:<10} {:<7.1} {}\n",
+            "{:<22} {:<8} {:<6} {:<18} {:<10} {:<7.1} {}{}\n",
             r.id,
             r.state,
             r.priority,
             r.targets_label(),
             r.gpu_mode,
             r.ram_gb,
+            cpu(r.cpu.to_string()),
             r.owner
         ));
     }
@@ -4547,6 +5054,189 @@ mod tests {
     use super::*;
 
     #[test]
+    fn remote_verification_does_not_trust_output_after_transport_failure() {
+        let verify = |code, state| verified_scope_state("host", "job.scope", code, state);
+        assert!(verify(255, "inactive\n").is_err());
+        assert!(verify(1, "").is_err());
+        assert!(!verify(0, "active\n").unwrap());
+        assert!(verify(3, "inactive\n").unwrap());
+    }
+
+    #[test]
+    fn remote_command_is_unchanged_unless_the_job_runs_nice() {
+        let cmd = ["python3".to_string(), "my job.py".to_string()];
+        let line = |nice| remote_scope_cmd("keel-x.scope", " --setenv=A=1", nice, &cmd);
+        assert_eq!(
+            line(false),
+            "systemd-run --user --scope --unit keel-x --setenv=A=1 --collect -- python3 'my job.py'"
+        );
+        assert!(line(true).ends_with(" --collect -- nice -n 10 python3 'my job.py'"));
+    }
+
+    #[test]
+    fn remote_deadline_preserves_unlimited_and_cannot_wrap() {
+        let start = 1_000_000;
+        assert_eq!(lease_deadline(start, 0), i64::MAX);
+        assert_eq!(lease_deadline(start, u64::MAX), i64::MAX);
+        assert_eq!(lease_deadline(start, i64::MAX as u64), i64::MAX);
+        assert_eq!(lease_deadline(start, 60), start + 60);
+    }
+
+    #[test]
+    fn gang_window_failures_are_independent_and_deadlines_never_extend() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("window");
+        let now = Utc::now().timestamp();
+        fs::write(
+            &path,
+            format!(r#"{{"state":"open","until":{}}}"#, now + 600),
+        )
+        .unwrap();
+        // Rejected before SSH. The other watcher succeeds on every pass.
+        let watchers = [
+            (Some("unlisted".into()), "window".into()),
+            (None, path.display().to_string()),
+        ];
+        let mut cap = Some(now + 120);
+        let mut failures = [0; 2];
+        let cfg = KeelConfig::default();
+        for n in 1..=MAX_REMOTE_PAUSE_PROBE_FAILURES {
+            let stop = check_running_pause_windows(
+                &cfg,
+                &watchers,
+                &mut cap,
+                &mut failures,
+                Duration::from_secs(90),
+            );
+            assert_eq!(stop.is_some(), n == MAX_REMOTE_PAUSE_PROBE_FAILURES);
+            assert_eq!(cap, Some(now + 120));
+        }
+        assert!(check_running_pause_windows(
+            &cfg,
+            &watchers,
+            &mut cap,
+            &mut failures,
+            Duration::ZERO
+        )
+        .unwrap()
+        .contains("deadline"));
+    }
+
+    #[test]
+    fn waiter_lock_is_shared_with_the_lock_group_and_usable_read_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Existing directory: a new file starts out in some group other than the lock group.
+        let dir = tmp.path().join("waiters");
+        fs::create_dir(&dir).unwrap();
+        let dir_gid = fs::metadata(&dir).unwrap().gid();
+        let mut gids = [0; 64];
+        let n = unsafe { libc::getgroups(64, gids.as_mut_ptr()) }.max(0) as usize;
+        let group = gids[..n].iter().filter(|g| **g != dir_gid).find_map(|&g| {
+            let entry = unsafe { libc::getgrgid(g) };
+            (!entry.is_null()).then(|| {
+                let name = unsafe { std::ffi::CStr::from_ptr((*entry).gr_name) };
+                (name.to_string_lossy().into_owned(), g)
+            })
+        });
+        let cfg = KeelConfig {
+            lock_dir: tmp.path().to_owned(),
+            lock_group: group.as_ref().map(|(name, _)| name.clone()),
+            ..Default::default()
+        };
+        let write = |id: &str| {
+            let opts = RunOptions {
+                targets: vec!["local".into()],
+                auto_place: false,
+                ram_gb: 0.0,
+                cpu: Default::default(),
+                gpu_mode: GpuMode::None,
+                priority: Priority::P1,
+                max_secs: 1,
+                timeout_secs: 1,
+                yield_grace_secs: 1,
+                tags: BTreeMap::new(),
+                owner: "test".into(),
+                job_key: None,
+                lease_id: Some(id.into()),
+                notify: None,
+                remote: false,
+                interruptible: false,
+                no_preflight: true,
+                cmd: vec!["true".into()],
+            };
+            write_waiter_record(&cfg, &prepare_run(&cfg, &opts).unwrap())
+        };
+        let _first = write("keel-0000000000000001").unwrap();
+        let lock = dir.join(".register.lock");
+        if let Some((_, gid)) = group {
+            let meta = fs::metadata(&lock).unwrap();
+            assert_eq!((meta.gid(), meta.mode() & 0o777), (gid, 0o664));
+        }
+        // An account without write access must still take the lock and be protected by it.
+        fs::set_permissions(&lock, fs::Permissions::from_mode(0o444)).unwrap();
+        let _second = write("keel-0000000000000002").unwrap();
+        assert!(write("keel-0000000000000001").is_err());
+    }
+
+    #[test]
+    fn aged_p2_head_cannot_be_signalled_before_it_runs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = KeelConfig {
+            lock_dir: tmp.path().to_owned(),
+            ..Default::default()
+        };
+        let layouts = [ensure_target_layout(tmp.path(), None, "local").unwrap()];
+        let first = TicketSpec {
+            owner: "aged",
+            priority: Priority::P2,
+            ram_gb: 0.0,
+            cpu: Default::default(),
+            gpu_mode: GpuMode::Exclusive,
+            interruptible: true,
+            lease_id: "keel-0000000000000001",
+            cmd: &[],
+            lock_group: None,
+            private_patterns: &[],
+        };
+        let _aged = create_gang_tickets_at(&layouts, &first, Some((1, 1.0)), false).unwrap();
+        let later = TicketSpec {
+            priority: Priority::P1,
+            lease_id: "keel-0000000000000002",
+            ..first
+        };
+        let tickets = create_gang_tickets(&layouts, &later).unwrap();
+        let prep = prepare_run(
+            &cfg,
+            &RunOptions {
+                targets: vec!["local".into()],
+                auto_place: false,
+                ram_gb: 0.0,
+                cpu: Default::default(),
+                gpu_mode: later.gpu_mode,
+                priority: later.priority,
+                max_secs: 1,
+                timeout_secs: 1,
+                yield_grace_secs: 1,
+                tags: BTreeMap::new(),
+                owner: "later".into(),
+                job_key: None,
+                lease_id: Some(later.lease_id.into()),
+                notify: None,
+                remote: false,
+                interruptible: false,
+                no_preflight: true,
+                cmd: vec!["true".into()],
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            cheap_contention_check(&cfg, &prep, &layouts, &tickets),
+            Some(AcquireOutcome::Wait { .. })
+        ));
+        assert!(!layouts[0].state_dir.join("yield.json").exists());
+    }
+
+    #[test]
     fn auto_remote_run_binds_the_ssh_host_and_pause_window_of_the_selected_node() {
         let mut cfg: KeelConfig = toml::from_str(
             r#"
@@ -4568,6 +5258,7 @@ pause_window_ssh_host = "host-a"
                 targets: vec!["node-a".into(), "node-b".into()],
                 auto_place: true,
                 ram_gb: 0.0,
+                cpu: Default::default(),
                 gpu_mode: GpuMode::Exclusive,
                 priority: Priority::P1,
                 max_secs: 60,
