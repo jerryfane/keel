@@ -402,6 +402,19 @@ impl Ticks {
         let allowed = lines.find_map(|l| l.strip_prefix("Cpus_allowed_list:"))?;
         Self::parse_allowed(&std::fs::read_to_string("/proc/stat").ok()?, allowed)
     }
+
+    /// Counters of all CPUs on this machine together.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn now_all() -> Option<Self> {
+        Self::now().map(|(ticks, _)| ticks)
+    }
+
+    /// Counters of all CPUs on this machine together, regardless of CPU affinity.
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) fn now_all() -> Option<Self> {
+        let stat = std::fs::read_to_string("/proc/stat").ok()?;
+        stat.lines().find_map(Self::parse)
+    }
 }
 
 #[cfg(target_os = "macos")]

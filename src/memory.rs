@@ -283,7 +283,7 @@ pub(crate) fn budget_sample(cfg: &KeelConfig, node: &NodeConfig) -> Option<(f64,
 }
 
 pub(crate) enum Admission<'a> {
-    Reserve(&'a str),
+    Reserve(&'a str, u32),
     AfterYield(&'a [&'a str]),
 }
 
@@ -303,7 +303,7 @@ pub(crate) fn check_admission(
         baseline = baseline.max(sibling.resident_baseline_gb);
         for entry in read_reservation_entries(cfg.effective_lock_dir(), &sibling.lock_target)? {
             if entry.ram_gb > 0.0
-                && !matches!(admission, Admission::Reserve(id) if entry.lease_id == id)
+                && !matches!(admission, Admission::Reserve(id, pid) if entry.lease_id == id && entry.pid == pid)
                 && !reservations.contains_key(&entry.lease_id)
                 && crate::queue::reservation_alive(&entry)
             {

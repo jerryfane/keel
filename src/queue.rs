@@ -776,7 +776,7 @@ fn register_active_lease_atomic(
         memory::check_admission(
             cfg,
             node,
-            memory::Admission::Reserve(lease_id),
+            memory::Admission::Reserve(lease_id, std::process::id()),
             ram_gb,
             gpu_mode != GpuMode::None,
             live_total_and_avail,
@@ -1534,7 +1534,7 @@ pub fn preflight_check(
             memory::check_admission(
                 cfg,
                 nc,
-                memory::Admission::Reserve(""),
+                memory::Admission::Reserve("", 0),
                 ram_gb,
                 gpu_mode != GpuMode::None,
                 None,
@@ -2342,8 +2342,8 @@ fn try_acquire_once(
             if !prep.non_preempting {
                 send_yield_signals(cfg, prep, layouts, &snapshot, &yield_signals);
             }
+            let cause = Some(WaitCause::from(&reason));
             let reason = reason.to_string();
-            let cause = WaitCause::of(&reason);
             return AcquireOutcome::Wait {
                 reason,
                 cause,

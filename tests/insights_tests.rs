@@ -187,34 +187,31 @@ async fn the_report_shows_load_and_runs_and_nothing_private() {
 }
 
 #[test]
-fn hold_messages_are_sorted_into_causes() {
-    for (text, cause) in [
-        ("studio GPU lock is busy", WaitCause::AnotherRun),
-        ("studio queued behind imgstudio", WaitCause::AnotherRun),
-        (
-            "external/manual GPU use unknown: cannot read its memory",
-            WaitCause::OutsideWork,
-        ),
-        (
-            "pause-window probe unreachable on box",
-            WaitCause::PauseWindow,
-        ),
-        ("studio is unreachable", WaitCause::Machine),
-        (
-            "8 GB RAM reservation leaves 60 GB free, need 66",
-            WaitCause::Memory,
-        ),
-        (
-            "studio GPU 91°C: thermal hold, new GPU leases wait until it cools to 75°C",
-            WaitCause::Heat,
-        ),
-        ("CPU budget: 1 cores wanted, 0 of 1 free", WaitCause::Cpu),
-    ] {
-        assert_eq!(WaitCause::of(text), Some(cause), "{text}");
+fn usage_page_names_every_wait_cause() {
+    let html = include_str!("../src/insights.html");
+    let line = html
+        .lines()
+        .find(|l| l.trim_start().starts_with("const CAUSES = {"))
+        .expect("CAUSES object missing from insights.html");
+    let body = line
+        .split_once('{')
+        .and_then(|(_, rest)| rest.rsplit_once('}'))
+        .map(|(inside, _)| inside)
+        .expect("malformed CAUSES object in insights.html");
+    let keys: std::collections::HashSet<&str> = body
+        .split(',')
+        .filter_map(|entry| {
+            entry
+                .split_once(':')
+                .map(|(k, _)| k.trim().trim_matches(['\'', '"']))
+        })
+        .collect();
+    for cause in WaitCause::ALL {
+        let serialized = serde_json::to_value(cause).unwrap();
+        let key = serialized.as_str().unwrap();
+        assert!(
+            keys.contains(key),
+            "usage page CAUSES is missing key '{key}' (found: {keys:?})"
+        );
     }
-    assert_eq!(WaitCause::of("something new"), None);
-    assert!(
-        include_str!("../src/insights.html").contains("cpu:"),
-        "usage page must name the cpu wait cause"
-    );
 }

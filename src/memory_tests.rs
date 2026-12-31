@@ -259,3 +259,105 @@ fn pressure_seen_only_by_an_admission_still_latches() {
     save(&path, &guard).unwrap();
     assert!(pending_signal(&cfg, node, &guard).unwrap().is_none());
 }
+
+#[test]
+fn reused_lease_id_counts_surviving_orphan_ram_on_sibling_node() {
+    let tmp = tempfile::tempdir().unwrap();
+    let node = |name: &str| NodeConfig {
+        name: name.into(),
+        lock_target: name.into(),
+        min_free_ram_gb: Some(20.0),
+        ..Default::default()
+    };
+    let cfg = KeelConfig {
+        lock_dir: tmp.path().join("locks"),
+        legacy_lock_dir: None,
+        nodes: vec![node("gpu-a"), node("gpu-b")],
+        ..Default::default()
+    };
+    let lease_id = "keel-00000000000000ac";
+    let res_path = cfg
+        .effective_lock_dir()
+        .join("gpu-a/state/ram-reservations.json");
+    fs::create_dir_all(res_path.parent().unwrap()).unwrap();
+
+    // 1. Crashed supervisor on gpu-a with a surviving child holding 40 GB:
+    // reusing the same lease_id on sibling node gpu-b must still count the orphan's 40 GB.
+    let mut orphan = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let orphan_pid = orphan.id();
+    let orphan_entry = crate::telemetry::ActiveLeaseEntry {
+        lease_id: lease_id.into(),
+        owner: "worker".into(),
+        ram_gb: 40.0,
+        gpu_mode: crate::scheduler::GpuMode::None,
+        uses_gpu: false,
+        pid: 999_999_999,
+        birth: "dead".into(),
+        child_pid: Some(orphan_pid),
+        child_birth: Some(crate::telemetry::proc_birth(orphan_pid)),
+        created_at: now(),
+    };
+    fs::write(&res_path, serde_json::to_vec(&[&orphan_entry]).unwrap()).unwrap();
+
+    let err = reserve_ram_atomic(
+        &cfg,
+        "gpu-b",
+        lease_id,
+        "worker",
+        30.0,
+        false,
+        Some((100.0, 80.0)),
+    )
+    .err()
+    .expect("surviving orphan RAM must be counted when reusing lease_id on sibling node");
+    assert!(err.contains("headroom"), "unexpected error: {err}");
+
+    let _ = orphan.kill();
+    let _ = orphan.wait();
+
+    // 2. Crashed supervisor with nothing left running: reusing the lease_id on gpu-b must work.
+    let dead_entry = crate::telemetry::ActiveLeaseEntry {
+        child_pid: None,
+        child_birth: None,
+        ..orphan_entry
+    };
+    fs::write(&res_path, serde_json::to_vec(&[&dead_entry]).unwrap()).unwrap();
+    let recovered = reserve_ram_atomic(
+        &cfg,
+        "gpu-b",
+        lease_id,
+        "worker",
+        30.0,
+        false,
+        Some((100.0, 80.0)),
+    )
+    .expect("reuse after crash with no surviving command must succeed");
+    drop(recovered);
+
+    // 3. Normal run by the same supervisor across sibling nodes must not count its own RAM twice.
+    fs::remove_file(&res_path).unwrap();
+    let own_a = reserve_ram_atomic(
+        &cfg,
+        "gpu-a",
+        lease_id,
+        "worker",
+        40.0,
+        false,
+        Some((100.0, 80.0)),
+    )
+    .expect("first sibling reservation");
+    let own_b = reserve_ram_atomic(
+        &cfg,
+        "gpu-b",
+        lease_id,
+        "worker",
+        40.0,
+        false,
+        Some((100.0, 80.0)),
+    )
+    .expect("same supervisor reserving on sibling node must not double-count its own RAM");
+    drop((own_a, own_b));
+}
