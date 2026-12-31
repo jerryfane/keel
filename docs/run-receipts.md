@@ -52,9 +52,9 @@ your own account in the configured lock directory.
 | `owner`, `uid`, `job_key_sha256` | Who asked. The job is bound by the SHA-256 of `--job-key`, null without one. The command line is never stored. |
 | `boot_id` | The boot session of the machine: `kern.bootsessionuuid` on macOS, `/proc/sys/kernel/random/boot_id` on Linux. |
 | `tags` | Labels given with `keel run --tag NAME=VALUE`, such as a campaign, trial or attempt. Keel gives them no meaning. Up to 16, each name once. |
-| `request` | What was asked, including `max_secs` (`--max`) and `queue_timeout_secs` (`--timeout`). 0 means no limit. |
+| `request` | What was asked, including `cpu` (`--cpu`, when given), `max_secs` (`--max`) and `queue_timeout_secs` (`--timeout`). 0 means no limit. |
 | `requested_at`, `queue_deadline_at` | When the run asked, and until when it would wait in the queue. **This is not a lease expiry.** |
-| `grant` | Null until the lease was acquired. Then the targets, GPU mode, RAM and run limit actually granted. A pause window can make `grant.max_secs` shorter than `request.max_secs`. |
+| `grant` | Null until the lease was acquired. Then the targets, GPU mode, RAM, CPU cores (when reserved) and run limit actually granted. A pause window can make `grant.max_secs` shorter than `request.max_secs`. |
 | `grant.granted_at` | Read from the clock right after the lease was acquired, before the command starts. |
 | `grant.started_at` | Read right after the command was started. The run limit counts from here, not from `granted_at`. |
 | `grant.lease_expires_at` | `started_at` plus `grant.max_secs`. Null before the start and when there is no limit. |
@@ -129,4 +129,6 @@ is over a limit, oldest first, but never the receipt of a live run. They are in
 
 Receipts are an addition. The queue, tickets, job records, `keel why` and `keel queue` are
 unchanged, and an older Keel ignores the directory. Readers must ignore fields they do not know. A
-changed meaning gets a new schema number.
+changed meaning gets a new schema number. Newer wait causes such as `cpu` are stored in
+`wait_cause` instead of `waited_for` so older binaries still load the receipt (ignoring the unknown
+field), and unknown wait causes are read as none.

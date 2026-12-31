@@ -14,7 +14,7 @@ use crate::lease_holders::LeaseHolders;
 use crate::macserve_view::parse_rfc3339_epoch;
 use crate::memory::locked_file;
 use crate::queue::{ensure_subdir, is_valid_lease_id};
-use crate::scheduler::GpuMode;
+use crate::scheduler::{DeferReason, GpuMode};
 use crate::telemetry::{
     atomic_write_fast, atomic_write_target, atomic_write_unflushed, proc_birth, proc_identity_for,
 };
@@ -99,27 +99,46 @@ pub enum WaitCause {
 }
 
 impl WaitCause {
-    /// From the text the queue prints while it waits; `None` for one it does not know.
-    pub fn of(reason: &str) -> Option<Self> {
-        let has = |parts: &[&str]| parts.iter().any(|p| reason.contains(p));
-        if has(&["GPU lock", "queued behind"]) {
-            Some(Self::AnotherRun)
-        } else if has(&["external/manual"]) {
-            Some(Self::OutsideWork)
-        } else if has(&["pause window", "pause-window", "pause_window"]) {
-            Some(Self::PauseWindow)
-        } else if has(&["thermal hold"]) {
-            Some(Self::Heat)
-        } else if has(&["unreachable", "fenced"]) {
-            Some(Self::Machine)
-        } else if has(&["RAM", "memory"]) {
-            Some(Self::Memory)
-        } else if has(&["CPU", "cores"]) {
-            Some(Self::Cpu)
-        } else {
-            None
+    pub const ALL: [Self; 7] = [
+        Self::AnotherRun,
+        Self::OutsideWork,
+        Self::Memory,
+        Self::Cpu,
+        Self::PauseWindow,
+        Self::Heat,
+        Self::Machine,
+    ];
+
+    /// Causes known to older `keel.attached-run-receipt/1` readers (before `cpu` was added).
+    fn is_legacy(self) -> bool {
+        !matches!(self, Self::Cpu)
+    }
+}
+
+impl From<&DeferReason> for WaitCause {
+    fn from(reason: &DeferReason) -> Self {
+        match reason {
+            DeferReason::FencedRemoteScope { .. } | DeferReason::NodeUnreachable { .. } => {
+                Self::Machine
+            }
+            DeferReason::ExternalManualBusy { .. } => Self::OutsideWork,
+            DeferReason::PauseWindowClosed { .. } => Self::PauseWindow,
+            DeferReason::GpuBusy { .. } | DeferReason::QueuedBehind { .. } => Self::AnotherRun,
+            DeferReason::RamBudgetExceeded { .. } | DeferReason::TelemetryUnavailable { .. } => {
+                Self::Memory
+            }
+            DeferReason::ThermalHold { .. } => Self::Heat,
         }
     }
+}
+
+fn deserialize_opt_wait_cause<'de, D>(deserializer: D) -> Result<Option<WaitCause>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::value::{Error as ValueError, StringDeserializer};
+    let raw: Option<String> = Option::deserialize(deserializer)?;
+    Ok(raw.and_then(|s| WaitCause::deserialize(StringDeserializer::<ValueError>::new(s)).ok()))
 }
 
 /// How long a waiting run was held by each cause.
@@ -233,6 +252,7 @@ pub struct End {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(from = "ReceiptWire", into = "ReceiptWire")]
 pub struct Receipt {
     pub schema: String,
     pub keel_version: String,
@@ -255,12 +275,103 @@ pub struct Receipt {
     pub request: Request,
     /// What the run waited for longest; absent when it did not wait, when the reason was not
     /// known, and in receipts of older versions.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waited_for: Option<WaitCause>,
     pub grant: Option<Grant>,
     pub supervisor: ProcessRef,
     pub command: Option<ProcessRef>,
     pub end: Option<End>,
+}
+
+/// Wire representation of `Receipt`: legacy wait causes go in `waited_for`, while newer causes
+/// such as `cpu` go in `wait_cause` so older binaries ignore the unknown field instead of
+/// rejecting the receipt.
+#[derive(Serialize, Deserialize)]
+struct ReceiptWire {
+    schema: String,
+    keel_version: String,
+    lease_id: String,
+    run_id: String,
+    uid: u32,
+    boot_id: Option<String>,
+    owner: String,
+    job_key_sha256: Option<String>,
+    tags: BTreeMap<String, String>,
+    state: ReceiptState,
+    requested_at: String,
+    queue_deadline_at: Option<String>,
+    request: Request,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_wait_cause"
+    )]
+    waited_for: Option<WaitCause>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_wait_cause"
+    )]
+    wait_cause: Option<WaitCause>,
+    grant: Option<Grant>,
+    supervisor: ProcessRef,
+    command: Option<ProcessRef>,
+    end: Option<End>,
+}
+
+impl From<Receipt> for ReceiptWire {
+    fn from(r: Receipt) -> Self {
+        let (waited_for, wait_cause) = match r.waited_for {
+            Some(c) if c.is_legacy() => (Some(c), None),
+            Some(c) => (None, Some(c)),
+            None => (None, None),
+        };
+        Self {
+            schema: r.schema,
+            keel_version: r.keel_version,
+            lease_id: r.lease_id,
+            run_id: r.run_id,
+            uid: r.uid,
+            boot_id: r.boot_id,
+            owner: r.owner,
+            job_key_sha256: r.job_key_sha256,
+            tags: r.tags,
+            state: r.state,
+            requested_at: r.requested_at,
+            queue_deadline_at: r.queue_deadline_at,
+            request: r.request,
+            waited_for,
+            wait_cause,
+            grant: r.grant,
+            supervisor: r.supervisor,
+            command: r.command,
+            end: r.end,
+        }
+    }
+}
+
+impl From<ReceiptWire> for Receipt {
+    fn from(w: ReceiptWire) -> Self {
+        Self {
+            schema: w.schema,
+            keel_version: w.keel_version,
+            lease_id: w.lease_id,
+            run_id: w.run_id,
+            uid: w.uid,
+            boot_id: w.boot_id,
+            owner: w.owner,
+            job_key_sha256: w.job_key_sha256,
+            tags: w.tags,
+            state: w.state,
+            requested_at: w.requested_at,
+            queue_deadline_at: w.queue_deadline_at,
+            request: w.request,
+            waited_for: w.wait_cause.or(w.waited_for),
+            grant: w.grant,
+            supervisor: w.supervisor,
+            command: w.command,
+            end: w.end,
+        }
+    }
 }
 
 fn stamp(t: DateTime<Utc>) -> String {

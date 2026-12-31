@@ -325,3 +325,68 @@ fn expiry_has_no_value_for_no_limit_or_an_impossible_date() {
     assert_eq!(after(t, u64::MAX), None);
     assert_eq!(after(t, 60), Some(stamp(t + TimeDelta::seconds(60))));
 }
+
+#[test]
+fn cpu_wait_cause_is_readable_by_old_and_new_readers() {
+    #[derive(Debug, PartialEq, Eq, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum OldWaitCause {
+        AnotherRun,
+        OutsideWork,
+        Memory,
+        PauseWindow,
+        Heat,
+        Machine,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct OldReceipt {
+        #[serde(default)]
+        waited_for: Option<OldWaitCause>,
+    }
+
+    let mut r = sample(
+        "keel-0123456789abcdef",
+        "1000-1",
+        ReceiptState::Closed,
+        ProcessRef {
+            pid: 1,
+            birth: String::new(),
+        },
+    );
+    r.waited_for = Some(WaitCause::Cpu);
+    let raw = serde_json::to_string(&r).unwrap();
+
+    // Older binaries only know the original 6 WaitCause variants and ignore unknown fields.
+    let old: OldReceipt =
+        serde_json::from_str(&raw).expect("old reader must accept receipt with CPU wait cause");
+    assert_eq!(old.waited_for, None);
+
+    // New reader still recovers WaitCause::Cpu.
+    let roundtrip: Receipt = serde_json::from_str(&raw).unwrap();
+    assert_eq!(roundtrip.waited_for, Some(WaitCause::Cpu));
+
+    // Legacy causes remain in waited_for for old readers.
+    r.waited_for = Some(WaitCause::AnotherRun);
+    let legacy_raw = serde_json::to_string(&r).unwrap();
+    let old_legacy: OldReceipt = serde_json::from_str(&legacy_raw).unwrap();
+    assert_eq!(old_legacy.waited_for, Some(OldWaitCause::AnotherRun));
+    let new_legacy: Receipt = serde_json::from_str(&legacy_raw).unwrap();
+    assert_eq!(new_legacy.waited_for, Some(WaitCause::AnotherRun));
+
+    // Receipts already written with `"waited_for": "cpu"` still load as WaitCause::Cpu.
+    let mut v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    v.as_object_mut().unwrap().remove("wait_cause");
+    v["waited_for"] = serde_json::json!("cpu");
+    let pre_fix: Receipt = serde_json::from_value(v.clone()).unwrap();
+    assert_eq!(pre_fix.waited_for, Some(WaitCause::Cpu));
+
+    // Unknown future causes load as None instead of making the receipt unreadable.
+    v["waited_for"] = serde_json::json!("future_cause");
+    let future_waited: Receipt = serde_json::from_value(v.clone()).unwrap();
+    assert_eq!(future_waited.waited_for, None);
+    v.as_object_mut().unwrap().remove("waited_for");
+    v["wait_cause"] = serde_json::json!("future_cause");
+    let future_cause: Receipt = serde_json::from_value(v).unwrap();
+    assert_eq!(future_cause.waited_for, None);
+}
