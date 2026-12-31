@@ -234,15 +234,119 @@ fn usage_page_names_every_wait_cause() {
     }
 }
 
-#[test]
-fn waiting_run_key_does_not_depend_on_start_time() {
-    let html = include_str!("../src/insights.html");
-    let line = html
-        .lines()
-        .find(|l| l.trim_start().starts_with("const idOf ="))
-        .expect("idOf missing from insights.html");
-    assert!(
-        !line.contains(".start"),
-        "idOf must not include r.start or focus on a waiting run is lost when it starts: {line}"
+#[tokio::test]
+async fn runs_in_same_second_have_distinct_stable_ids() {
+    let dir = TempDir::new().unwrap();
+    let cfg = config(&dir);
+    let receipts = dir.path().join("locks/receipts");
+    fs::create_dir_all(&receipts).unwrap();
+    let now = Utc::now().timestamp();
+    let asked = now - 300;
+    let pid = std::process::id();
+    let birth = keel::telemetry::proc_birth(pid);
+
+    let write_open = |run_id: &str, ram_gb: f64, start: Option<i64>| {
+        let lease = "keel-0123456789abcdef";
+        let state = if start.is_some() {
+            "running"
+        } else {
+            "requested"
+        };
+        let grant = start.map(|s| {
+            json!({
+                "granted_at": stamp(s),
+                "targets": ["mac"],
+                "gpu_mode": "shared",
+                "ram_gb": ram_gb,
+                "max_secs": 600,
+                "started_at": stamp(s),
+                "lease_expires_at": stamp(s + 600),
+            })
+        });
+        let body = json!({
+            "schema": "keel.attached-run-receipt/1", "keel_version": "t", "lease_id": lease,
+            "run_id": run_id, "uid": unsafe { libc::getuid() }, "boot_id": null, "owner": "builder",
+            "job_key_sha256": null, "tags": {}, "state": state,
+            "requested_at": stamp(asked), "queue_deadline_at": null,
+            "request": {"targets": ["mac"], "auto_place": false, "gpu_mode": "shared",
+                "ram_gb": ram_gb, "priority": "p1", "interruptible": false, "remote": false,
+                "max_secs": 600, "queue_timeout_secs": 0},
+            "waited_for": null,
+            "grant": grant,
+            "supervisor": {"pid": pid, "birth": birth}, "command": null,
+            "end": null,
+        });
+        fs::write(
+            receipts.join(format!("{lease}.{run_id}.json")),
+            body.to_string(),
+        )
+        .unwrap();
+    };
+
+    let run_a = format!("{}-101", asked * 1000);
+    let run_b = format!("{}-102", asked * 1000);
+    write_open(&run_a, 11.0, None);
+    write_open(&run_b, 22.0, None);
+
+    let server = start_web_server(Arc::new(cfg), "127.0.0.1:0", false)
+        .await
+        .unwrap();
+
+    let find_by_ram = |runs: &[Value], ram: f64| -> Value {
+        runs.iter()
+            .find(|r| r["ram_gb"].as_f64() == Some(ram))
+            .cloned()
+            .unwrap_or_else(|| panic!("run with ram_gb={ram} missing in {runs:?}"))
+    };
+
+    let before: Value =
+        serde_json::from_str(&get(server.bound_addr, "/data?hours=6").await).unwrap();
+    let before_runs = before["report"]["runs"].as_array().unwrap();
+    assert_eq!(before_runs.len(), 2);
+    let a_before = find_by_ram(before_runs, 11.0);
+    let b_before = find_by_ram(before_runs, 22.0);
+    assert_eq!(a_before["project"], b_before["project"]);
+    assert_eq!(a_before["asked"], b_before["asked"]);
+    assert_eq!(a_before["kind"], b_before["kind"]);
+    let id_a = a_before["id"]
+        .as_str()
+        .expect("waiting run must have a string id")
+        .to_string();
+    let id_b = b_before["id"]
+        .as_str()
+        .expect("second waiting run must have a string id")
+        .to_string();
+    assert!(!id_a.is_empty() && !id_b.is_empty());
+    assert_ne!(
+        id_a, id_b,
+        "two runs of the same project, second and kind must have different IDs"
     );
+
+    // First run starts; its ID must stay the same.
+    write_open(&run_a, 11.0, Some(asked + 30));
+    let after: Value =
+        serde_json::from_str(&get(server.bound_addr, "/data?hours=24").await).unwrap();
+    let after_runs = after["report"]["runs"].as_array().unwrap();
+    let a_after = find_by_ram(after_runs, 11.0);
+    let b_after = find_by_ram(after_runs, 22.0);
+    assert_eq!(a_after["result"], "running");
+    assert_eq!(a_after["start"], asked + 30);
+    assert_eq!(
+        a_after["id"].as_str(),
+        Some(id_a.as_str()),
+        "run ID must be identical before and after start"
+    );
+    assert_eq!(b_after["id"].as_str(), Some(id_b.as_str()));
+
+    let now_runs = after["now"]["runs"].as_array().unwrap();
+    assert_eq!(
+        find_by_ram(now_runs, 11.0)["id"].as_str(),
+        Some(id_a.as_str())
+    );
+    assert_eq!(
+        find_by_ram(now_runs, 22.0)["id"].as_str(),
+        Some(id_b.as_str())
+    );
+
+    server.shutdown().await;
 }
