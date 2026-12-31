@@ -156,6 +156,10 @@ pub struct RoutingFigures {
     pub waiting_now: Option<WaitingNow>,
 }
 
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OmittedRows {
     pub total: usize,
@@ -175,10 +179,15 @@ pub struct RoutingView {
     pub figures: RoutingFigures,
     /// `waited` rows dropped by the row limit (known zeros are removed first).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub waited_omitted: Option<OmittedRows>,
+    pub waited_cut: Option<OmittedRows>,
     /// `no_slot` rows dropped by the row limit (known zeros are removed first).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub no_slot_omitted: Option<OmittedRows>,
+    pub no_slot_cut: Option<OmittedRows>,
+    /// Numeric totals kept alongside `*_cut` so pages left open across an upgrade still show "and N more".
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub waited_omitted: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub no_slot_omitted: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -293,8 +302,10 @@ fn routing_view(raw: Value, now_epoch: i64) -> RoutingView {
         to: None,
         ends_now: false,
         figures: RoutingFigures::default(),
-        waited_omitted: None,
-        no_slot_omitted: None,
+        waited_cut: None,
+        no_slot_cut: None,
+        waited_omitted: 0,
+        no_slot_omitted: 0,
     };
     let Ok(raw) = serde_json::from_value::<RawRouting>(raw) else {
         return unusable(None);
@@ -319,7 +330,7 @@ fn routing_view(raw: Value, now_epoch: i64) -> RoutingView {
     if let Some(total) = &mut figures.total_min {
         total.median = amount(total.median);
     }
-    let waited_omitted = figures.waited.as_mut().and_then(|rows| {
+    let waited_cut = figures.waited.as_mut().and_then(|rows| {
         for row in rows.iter_mut() {
             row.host = sanitize_short(&row.host, 32);
             let (code, text) = known_entry(&row.reason, HOST_REASONS, "other", "other reason");
@@ -339,7 +350,7 @@ fn routing_view(raw: Value, now_epoch: i64) -> RoutingView {
             |r| r.minutes.is_none(),
         )
     });
-    let no_slot_omitted = figures.no_slot.as_mut().and_then(|rows| {
+    let no_slot_cut = figures.no_slot.as_mut().and_then(|rows| {
         rows.sort_by_key(|a| std::cmp::Reverse(a.jobs));
         let omitted = cut_rows(rows, |r| r.jobs.is_none_or(|j| j > 0), |r| r.jobs.is_none());
         for row in rows {
@@ -353,6 +364,8 @@ fn routing_view(raw: Value, now_epoch: i64) -> RoutingView {
     if let Some(waiting) = &mut figures.waiting_now {
         waiting.oldest_min = amount(waiting.oldest_min);
     }
+    let waited_omitted = waited_cut.map_or(0, |o| o.total);
+    let no_slot_omitted = no_slot_cut.map_or(0, |o| o.total);
     RoutingView {
         ok: true,
         age_secs,
@@ -360,6 +373,8 @@ fn routing_view(raw: Value, now_epoch: i64) -> RoutingView {
         to,
         ends_now,
         figures,
+        waited_cut,
+        no_slot_cut,
         waited_omitted,
         no_slot_omitted,
     }
