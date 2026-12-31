@@ -557,14 +557,14 @@ function renderWho() {
     return { name, n: askedIn(list, a, b).length, keel, ci, all: union(list, a, b), added: sum(list.map(r => clip(r, a, b))) };
   }).sort((p, q) => q.all - p.all || q.n - p.n), most = Math.max(1, ...rows.map(r => r.keel + r.ci));
   if (!rows.length) return put('who', h('p', { class: 'meta' }, 'No runs in this time.'));
-  put('who', h('div', { class: 'rows' }, rows.map(r => h('button', { class: 'use', 'aria-pressed': project === r.name, tip: `CI jobs ${hrs(r.ci)}, Keel runs ${hrs(r.keel)}. All its runs added up: ${hrs(r.added)}.`, style: { textDecoration: 'none', cursor: 'pointer' }, on: { click: () => setProject(r.name) } },
+  put('who', h('div', { class: 'rows' }, rows.map(r => h('button', { class: 'use', 'data-key': r.name, 'aria-pressed': project === r.name, tip: `CI jobs ${hrs(r.ci)}, Keel runs ${hrs(r.keel)}. All its runs added up: ${hrs(r.added)}.`, style: { textDecoration: 'none', cursor: 'pointer' }, on: { click: () => setProject(r.name) } },
     h('b', {}, r.name), h('span', { class: 'track' }, r.keel > 0 && h('i', { style: { width: r.keel / most * 100 + '%' } }), r.ci > 0 && h('i', { class: 'ci', style: { width: r.ci / most * 100 + '%' } })),
     h('span', { class: 'v' }, hrs(r.all), ' ', h('small', {}, r.n ? count(r.n, 'run') : 'asked before'))))),
     h('div', { class: 'legend' }, h('span', {}, h('i', { class: 'b', style: { background: 'var(--ok)' } }), 'Keel runs'), h('span', {}, h('i', { class: 'b', style: { background: 'var(--ci)' } }), 'CI jobs')));
 }
 
 // ---- 4. waiting ----
-function runRow(r, right) { return h('button', { class: 'line', on: { click: () => showRun(r) } }, h('span', { class: 't' }, h('b', {}, r.project), ' ' + title(r), h('br'), h('small', {}, when(r.asked))), h('span', {}, right)); }
+function runRow(r, right) { return h('button', { class: 'line', 'data-key': idOf(r), on: { click: () => showRun(r) } }, h('span', { class: 't' }, h('b', {}, r.project), ' ' + title(r), h('br'), h('small', {}, when(r.asked))), h('span', {}, right)); }
 function renderWaits() {
   const [a, b] = span(), w = waitsIn(a, b), v = w.map(x => x.wait);
   if (!w.length) return put('waits', h('p', { class: 'meta' }, 'Nobody asked for a run in this time.'));
@@ -594,7 +594,7 @@ function renderHeat() {
     for (let x = 0; x < 24; x++) {
       const v = all[i][x], c = cells[i][x], p = n => String(n).padStart(2, '0'), pc = avg(c, 2);
       const text = `${d}, ${p(x)}:00 to ${p((x + 1) % 24)}:00. ` + (v == null ? 'Nothing recorded yet.' : `Graphics ${Math.round(v)} % on average, busy ${pct(avg(c, 1))} of the time` + (pc != null ? `, processor ${Math.round(pc)} %` : '') + `. From ${count(c.length, 'day')}.`);
-      out.push(h('i', { class: v == null ? 'none' : '', 'data-tip': text, 'aria-label': text, role: 'img', style: v == null ? {} : { background: `rgba(var(--heat),${(.04 + .92 * v / most).toFixed(2)})` } }));
+      out.push(h('i', { class: v == null ? 'none' : '', 'data-key': `${d}-${x}`, 'data-tip': text, 'aria-label': text, role: 'img', style: v == null ? {} : { background: `rgba(var(--heat),${(.04 + .92 * v / most).toFixed(2)})` } }));
     }
   });
   out.push(h('span')); for (let x = 0; x < 24; x += 6) out.push(h('span', { class: 'h', style: { gridColumn: 'span 6' } }, String(x).padStart(2, '0') + ':00'));
@@ -615,13 +615,13 @@ function renderLost() {
   const failed = badNow ? `${badNow} of ${count(n, 'run')} failed or were stopped` + (badBefore ? `, and ${badBefore} asked for before this time` : '')
     : `${count(badBefore, 'run')} asked for before this time failed or ${badBefore === 1 ? 'was' : 'were'} stopped`;
   const groups = new Map();
-  for (const r of bad) { const k = r.project + '|' + title(r) + '|' + r.result, g = groups.get(k) || { r, n: 0, t: 0 }; g.n++; g.t += clip(r, a, b); if (r.asked >= g.r.asked) g.r = r; groups.set(k, g); }
+  for (const r of bad) { const k = r.project + '|' + title(r) + '|' + r.result, g = groups.get(k) || { k, r, n: 0, t: 0 }; g.n++; g.t += clip(r, a, b); if (r.asked >= g.r.asked) g.r = r; groups.set(k, g); }
   out.push(h('p', { class: 'answer' }, bad.length ? `${failed}. ${bad.length === 1 ? 'It' : 'They'} used ${hrs(lost)} of run time` + (whole ? `, ${pct(lost / whole)} of all.` : '.') : list.length ? 'No run failed or was stopped.' : 'No runs in this time.'));
-  if (bad.length) out.push(h('div', { class: 'rows' }, [...groups.values()].sort((p, q) => q.t - p.t || q.n - p.n).slice(0, 6).map(g => h('button', { class: 'line', on: { click: () => showRun(g.r) } },
+  if (bad.length) out.push(h('div', { class: 'rows' }, [...groups.values()].sort((p, q) => q.t - p.t || q.n - p.n).slice(0, 6).map(g => h('button', { class: 'line', 'data-key': g.k, on: { click: () => showRun(g.r) } },
     h('span', { class: 't' }, h('b', {}, g.r.project), ' ' + title(g.r), h('br'), h('small', {}, RESULTS[g.r.result] + (g.n > 1 ? ` ${g.n} times, last ` : ', ') + when(g.r.asked))), h('span', {}, hrs(g.t))))));
   if (!project) {
     const m = over('idle_model', a, b);
-    if (m.known && m.total / m.known > 1) out.push(h('div', { class: 'h3' }, 'Memory held for nothing'), h('p', { class: 'k-n' }, h('span', { tip: `Averaged over the time measured. ${rep.ram_total_gb ? pct(m.total / m.known / rep.ram_total_gb) + ' of the whole memory.' : ''}` }, `${gb(m.total / m.known)} on average`), ' were taken by a language model that answered nobody.'));
+    if (m.known && m.total / m.known > 1) out.push(h('div', { class: 'h3' }, 'Memory held for nothing'), h('p', { class: 'k-n' }, h('span', { 'data-key': 'idle-model', tip: `Averaged over the time measured. ${rep.ram_total_gb ? pct(m.total / m.known / rep.ram_total_gb) + ' of the whole memory.' : ''}` }, `${gb(m.total / m.known)} on average`), ' were taken by a language model that answered nobody.'));
   }
   put('lost', out);
 }
@@ -629,7 +629,7 @@ function renderLost() {
 // ---- batch servers ----
 function batchHost(x) {
   const state = x.state === 'unknown' ? 'State unknown' : (x.state === 'open' ? 'Takes jobs' : 'Takes no new jobs now' + (x.reason ? ': ' + x.reason : '')) + (x.jobs_running != null ? `, ${x.jobs_running} running` : '') + (x.jobs_waiting ? `, ${x.jobs_waiting} waiting` : '');
-  const blocked = Math.round(x.idle?.blocked_cpus || 0), blockedBy = x.idle?.blocked_by_text || x.idle?.blocked_by;
+  const blocked = Math.round(x.idle?.blocked_cpus || 0), blockedBy = x.idle?.blocked_by_text;
   return h('div', { class: 'line' }, h('span', { class: 't' }, h('b', {}, x.name), h('br'), h('small', {}, state), ...(blocked > 0 ? [h('br'), h('small', {}, `${count(blocked, 'free processor')} cannot be used now` + (blockedBy ? ': ' + blockedBy : ''))] : [])),
     h('span', { class: 'v' }, x.cpus_total != null && x.cpus_used != null ? `${Math.max(0, Math.round(x.cpus_total - x.cpus_used))} of ${Math.round(x.cpus_total)} processors free` : '', h('br'), h('small', {}, x.mem_total_gb != null && x.mem_used_gb != null ? `${Math.max(0, Math.round(x.mem_total_gb - x.mem_used_gb))} of ${gb(x.mem_total_gb)} memory free` : '')));
 }
@@ -652,23 +652,22 @@ function batchRouting(r) {
   const tiles = [...(hasWait ? [st(w.median, 'usual wait', waitTip), st(w.p90, '9 of 10 waited less', waitTip), st(w.max, 'longest wait', waitTip)] : []),
     ...(all?.median != null ? [st(all.median, 'usual time to the result', 'From the request until the results were back.')] : hasWait ? [st(null, 'usual time to the result', 'From the request until the results were back.')] : [])];
   const notes = [!hasWait && (w?.n === 0 ? 'No waiting time measured yet.' : 'Waiting time not known.'), !hasWait && all?.median == null && 'Time to the result not known.'].filter(Boolean);
-  const allWhy = waited && waited.filter(x => x.minutes == null || x.minutes > 0);
-  const why = allWhy && allWhy.slice(0, 5), cutWhy = allWhy ? allWhy.slice(5) : [];
-  const moreWhy = cutWhy.length + (r.waited_omitted || 0);
-  const moreWhyUnknown = cutWhy.filter(x => x.minutes == null).length + (r.waited_omitted_unknown || 0);
-  const lost = none && none.filter(x => x.jobs == null || x.jobs > 0);
-  const moreLost = r.no_slot_omitted || 0, moreLostUnknown = r.no_slot_omitted_unknown || 0;
+  const why = waited && waited.slice(0, 5), cutWhy = waited ? waited.slice(5) : [];
+  const moreWhy = cutWhy.length + (r.waited_omitted?.total || 0);
+  const moreWhyUnknown = cutWhy.filter(x => x.minutes == null).length + (r.waited_omitted?.unknown || 0);
+  const lost = none;
+  const moreLost = r.no_slot_omitted?.total || 0, moreLostUnknown = r.no_slot_omitted?.unknown || 0;
   return [h('div', { class: 'h3' }, heading), ends ? h('p', { class: 'k-n', style: { marginBottom: '12px' } }, ends) : h('p', { class: 'meta' }, 'Job counts not known.'),
     qLine,
     notes.length > 0 && h('p', { class: 'meta' }, notes.join(' ')),
     tiles.length > 0 && h('div', { class: 'stats' }, tiles),
     why == null ? [h('div', { class: 'h3' }, h('span', { tip: 'A job counts once per server and reason, so do not add these up.' }, 'What kept jobs waiting')), h('p', { class: 'meta' }, 'Not known at the moment.')]
       : why.length > 0 && [h('div', { class: 'h3' }, h('span', { tip: 'A job counts once per server and reason, so do not add these up.' }, 'What kept jobs waiting')),
-        h('div', { class: 'rows' }, why.map(x => row(`${x.host}: ${x.reason_text || x.reason}`, [x.minutes != null ? min(x.minutes) : 'time unknown', ' ', h('small', {}, x.jobs != null ? count(x.jobs, 'job') : 'jobs unknown')]))),
+        h('div', { class: 'rows' }, why.map(x => row(`${x.host}: ${x.reason_text}`, [x.minutes != null ? min(x.minutes) : 'time unknown', ' ', h('small', {}, x.jobs != null ? count(x.jobs, 'job') : 'jobs unknown')]))),
         moreWhy > 0 && h('p', { class: 'meta', style: { marginTop: '6px' } }, `and ${moreWhy} more` + (moreWhyUnknown > 0 ? `, ${moreWhyUnknown} with unknown time` : ''))],
     lost == null ? [h('div', { class: 'h3' }, 'Why jobs found no place'), h('p', { class: 'meta' }, 'Not known at the moment.')]
       : lost.length > 0 && [h('div', { class: 'h3' }, 'Why jobs found no place'),
-        h('div', { class: 'rows' }, lost.map(x => row(big(x.cause_text || x.cause) + (x.short_wait ? ', asked to wait under 5 min' : ''), x.jobs != null ? count(x.jobs, 'job') : 'unknown'))),
+        h('div', { class: 'rows' }, lost.map(x => row(big(x.cause_text) + (x.short_wait ? ', asked to wait under 5 min' : ''), x.jobs != null ? count(x.jobs, 'job') : 'unknown'))),
         moreLost > 0 && h('p', { class: 'meta', style: { marginTop: '6px' } }, `and ${moreLost} more` + (moreLostUnknown > 0 ? `, ${moreLostUnknown} with unknown count` : ''))]].flat(2);
 }
 function drawBatch() {
@@ -700,7 +699,7 @@ function showRun(r) {
 
 // ---- hints on numbers: hover, focus or tap ----
 let restoringFocus = false;
-const focusKey = el => `${el.tagName}\0${el.className}\0${el.textContent}`;
+const focusKey = el => el.dataset.key != null ? `${el.tagName}\0k\0${el.dataset.key}` : `${el.tagName}\0t\0${el.className}\0${el.textContent}`;
 function redraw(box, draw) {
   const f = document.activeElement, inside = box.contains(f) && f !== box;
   const scope = inside ? (f.closest('[id]') || box) : null;
@@ -736,12 +735,18 @@ function setUpHints() {
   document.addEventListener('click', e => { const el = e.target.closest?.('[data-tip]'); if (el && !el.matches('button')) show(e); else hide(); });
   // A refresh replaces the elements; an open hint follows its label within the same section.
   return {
-    snap: () => !$('tip').hidden && marker == null && shown ? { key: focusKey(shown), scope: shownScope } : null,
+    snap: () => {
+      if ($('tip').hidden || marker != null || !shown) return null;
+      const key = focusKey(shown), root = (shownScope && $(shownScope)) || document;
+      const nth = [...root.querySelectorAll('[data-tip]')].filter(e => focusKey(e) === key).indexOf(shown);
+      return { key, scope: shownScope, nth };
+    },
     keep: saved => {
       if (!saved) { if ($('tip').hidden) { shown = null; shownScope = null; } return; }
       if (shown && shown.isConnected) return;
       const root = (saved.scope && $(saved.scope)) || document;
-      const again = [...root.querySelectorAll('[data-tip]')].find(e => focusKey(e) === saved.key);
+      const matches = [...root.querySelectorAll('[data-tip]')].filter(e => focusKey(e) === saved.key);
+      const again = matches[saved.nth] || matches[0];
       if (again) showEl(again); else hide();
     },
   };
