@@ -95,7 +95,7 @@ fn keel_run(r: &Receipt, alive: bool, private: &[String]) -> Option<Run> {
         },
     };
     Some(Run {
-        id: (!r.run_id.is_empty()).then(|| r.run_id.clone()),
+        id: Some(r.run_id.clone()),
         source: "keel",
         project: sanitize_short(&mask_caller_label(&r.owner, private).0, 48),
         kind: String::new(),

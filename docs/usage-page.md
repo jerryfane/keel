@@ -46,4 +46,5 @@ replaces the file as a whole. At most 4 MiB and 20,000 jobs are read; a damaged 
 
 `GET /data?now` answers the present state (the page asks every 5 seconds), `GET /data?hours=24` the
 runs and load of a range. Answers for a range are computed once and kept for 50 seconds, for 30 days
-4 minutes. Neither contains command lines, paths or lease labels beyond the project name.
+4 minutes. Neither contains command lines, paths or lease labels beyond the project name. A Keel run
+carries its run ID, which is the time it was asked for and the process ID of its `keel run`.
